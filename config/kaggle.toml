@@ -1,0 +1,18 @@
+[paths]
+amazon_instances = "${KAGGLE_AMAZON_INSTANCES_PATH}"
+lpg_instances = "${KAGGLE_LPG_INSTANCES_PATH}"
+traffic_multipliers = "${KAGGLE_TRAFFIC_MULTIPLIERS_PATH}"
+
+[outputs]
+directory = "../outputs"
+
+[reproduction]
+test_route_count = 50
+split_seed = 1000
+training_seed = 0
+training_episodes = 1000
+training_epochs = 60
+batch_size = 256
+relative_tolerance = 0.01
+percentage_point_tolerance = 1.0
+capacity_tolerance = 0.01
