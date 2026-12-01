@@ -65,6 +65,9 @@ export default function Results({ req, res, loading }: Props) {
       <div className="flex flex-wrap items-center gap-3">
         <span className={`rounded-full px-3 py-1 text-xs font-medium ${badge[1]}`}>{badge[0]}</span>
         <span className="text-sm text-slate-500">{res.model_status}</span>
+        <span className="text-sm text-slate-500">
+          λ={res.lambda_weight.toFixed(1)} · online PPO update #{res.agent_training_updates}
+        </span>
       </div>
 
       <div className="grid grid-cols-2 gap-4 md:grid-cols-4">

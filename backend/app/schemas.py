@@ -53,7 +53,7 @@ class RouteRequest(ContractModel):
     stops: list[Stop] = Field(min_length=1, max_length=25)
     vehicle: VehicleSpec
     departure_time: str
-    traffic: Literal["low", "moderate", "heavy"]
+    lambda_weight: float = Field(default=2.0, ge=0, le=100, allow_inf_nan=False)
 
     @field_validator("departure_time")
     @classmethod
@@ -99,6 +99,8 @@ class CompareResponse(ContractModel):
     model_status: str
     baseline: RouteResult
     optimized: RouteResult | None
+    lambda_weight: float
+    agent_training_updates: int
     emission_assumptions: EmissionAssumptions
 
 
@@ -106,3 +108,4 @@ class HealthResponse(ContractModel):
     status: str
     model_loaded: bool
     model_checkpoint: str | None
+    live_routing_available: bool

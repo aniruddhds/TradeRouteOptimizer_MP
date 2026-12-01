@@ -5,7 +5,9 @@ import { errorMessage, getRouteService } from "./services/routeService";
 import type { CompareResponse, RouteRequest } from "./types/route";
 
 const service = getRouteService();
-const SOURCE = import.meta.env.VITE_DATA_SOURCE === "api" ? "Backend API" : "Demo (synthetic data, mock service)";
+const SOURCE = import.meta.env.VITE_DATA_SOURCE === "mock"
+  ? "Demo (synthetic data, heuristic only)"
+  : "TomTom live traffic + online PPO";
 
 type Tab = "planner" | "results";
 const NAV: { id: Tab; label: string }[] = [

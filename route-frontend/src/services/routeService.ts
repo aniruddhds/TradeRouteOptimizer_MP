@@ -5,7 +5,7 @@ import { mockRouteService } from "./mockRouteService";
 // The only place the app talks to the backend. Pages never import axios directly.
 const http = axios.create({
   baseURL: import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000",
-  timeout: 60_000,
+  timeout: 180_000,
 });
 
 export const httpRouteService: RouteService = {
@@ -15,7 +15,7 @@ export const httpRouteService: RouteService = {
 };
 
 export function getRouteService(): RouteService {
-  return import.meta.env.VITE_DATA_SOURCE === "api" ? httpRouteService : mockRouteService;
+  return import.meta.env.VITE_DATA_SOURCE === "mock" ? mockRouteService : httpRouteService;
 }
 
 export function errorMessage(e: unknown): string {

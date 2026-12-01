@@ -1,7 +1,6 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
-import type { Depot, RouteRequest, Stop, TrafficLevel, VehicleType } from "../types/route";
-import { DEMO_DEPOT, DEMO_STOPS } from "../services/mockRouteService";
+import type { Depot, RouteRequest, Stop, VehicleType } from "../types/route";
 
 const VEHICLES: { value: VehicleType; label: string; capacity: number }[] = [
   { value: "van", label: "Delivery van", capacity: 800 },
@@ -11,15 +10,21 @@ const VEHICLES: { value: VehicleType; label: string; capacity: number }[] = [
 const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
 const inRange = (v: number, lo: number, hi: number) => Number.isFinite(v) && v >= lo && v <= hi;
 const inp = "w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-green-600";
+const localTime = () => {
+  const now = new Date();
+  return `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+};
 
 export function validateInputs(depot: Depot, stops: Stop[], capacity: number, departure: string): string[] {
   const errs: string[] = [];
-  if (!inRange(depot.location.lat, -90, 90) || !inRange(depot.location.lng, -180, 180)) errs.push("Depot coordinates are out of range.");
+  if (!depot.name.trim()) errs.push("Enter a depot name.");
+  if (!inRange(depot.location.lat, -90, 90) || !inRange(depot.location.lng, -180, 180)) errs.push("Enter valid depot coordinates.");
   if (stops.length < 1 || stops.length > 25) errs.push("Add between 1 and 25 delivery stops.");
   if (!(capacity > 0)) errs.push("Vehicle capacity must be greater than 0 kg.");
   if (!TIME.test(departure)) errs.push("Departure time must be HH:MM.");
   stops.forEach((st, i) => {
     const tag = `Stop ${i + 1} (${st.name || "unnamed"})`;
+    if (!st.name.trim()) errs.push(`${tag}: enter a stop name.`);
     if (!inRange(st.location.lat, -90, 90) || !inRange(st.location.lng, -180, 180)) errs.push(`${tag}: invalid coordinates.`);
     if (!(st.load_kg > 0)) errs.push(`${tag}: package load must be greater than 0 kg.`);
     if (!TIME.test(st.window_start) || !TIME.test(st.window_end)) errs.push(`${tag}: time windows must be HH:MM.`);
@@ -34,23 +39,33 @@ interface Props {
 }
 
 export default function RoutePlanner({ onRun, loading }: Props) {
-  const [depot, setDepot] = useState<Depot>(DEMO_DEPOT);
-  const [stops, setStops] = useState<Stop[]>(DEMO_STOPS);
+  const [depot, setDepot] = useState<Depot>({
+    name: "Depot",
+    location: { lat: Number.NaN, lng: Number.NaN },
+  });
+  const [stops, setStops] = useState<Stop[]>([]);
   const [vehicle, setVehicle] = useState<VehicleType>("van");
   const [capacity, setCapacity] = useState(VEHICLES[0].capacity);
-  const [departure, setDeparture] = useState("09:00");
-  const [traffic, setTraffic] = useState<TrafficLevel>("moderate");
+  const [departure, setDeparture] = useState(localTime);
+  const [lambdaWeight, setLambdaWeight] = useState(2);
   const [errors, setErrors] = useState<string[]>([]);
-  const [nextExample, setNextExample] = useState(0);
 
   const updateStop = (i: number, patch: Partial<Stop>) =>
     setStops((prev) => prev.map((st, j) => (j === i ? { ...st, ...patch } : st)));
   const updateCoord = (i: number, key: "lat" | "lng", value: string) =>
-    setStops((prev) => prev.map((st, j) => (j === i ? { ...st, location: { ...st.location, [key]: Number(value) } } : st)));
+    setStops((prev) => prev.map((st, j) => (j === i ? {
+      ...st,
+      location: { ...st.location, [key]: value === "" ? Number.NaN : Number(value) },
+    } : st)));
   const addStop = () => {
-    const ex = DEMO_STOPS[nextExample % DEMO_STOPS.length];
-    setStops((prev) => [...prev, { ...ex, id: `X${Date.now()}`, name: `${ex.name} (new)` }]);
-    setNextExample((n) => n + 1);
+    setStops((prev) => [...prev, {
+      id: `stop-${Date.now()}`,
+      name: "",
+      location: { lat: Number.NaN, lng: Number.NaN },
+      load_kg: 1,
+      window_start: departure,
+      window_end: "23:59",
+    }]);
   };
 
   const submit = (e: FormEvent) => {
@@ -58,25 +73,31 @@ export default function RoutePlanner({ onRun, loading }: Props) {
     const errs = validateInputs(depot, stops, capacity, departure);
     setErrors(errs);
     if (errs.length) return;
-    onRun({ depot, stops, vehicle: { type: vehicle, capacity_kg: capacity }, departure_time: departure, traffic });
+    onRun({
+      depot,
+      stops,
+      vehicle: { type: vehicle, capacity_kg: capacity },
+      departure_time: departure,
+      lambda_weight: lambdaWeight,
+    });
   };
 
   return (
     <form onSubmit={submit} className="space-y-6">
       <section className="rounded-xl border border-slate-200 bg-white p-5">
         <h2 className="mb-1 font-semibold">Depot and vehicle</h2>
-        <p className="mb-4 text-xs text-slate-500">Demo values are synthetic Bengaluru locations, not real depots.</p>
+        <p className="mb-4 text-xs text-slate-500">Enter the depot and delivery stops for this route. Live TomTom traffic is used by the backend.</p>
         <div className="grid gap-3 md:grid-cols-3">
           <label className="text-sm">Depot name
             <input className={inp} value={depot.name} onChange={(e) => setDepot({ ...depot, name: e.target.value })} />
           </label>
           <label className="text-sm">Depot latitude
-            <input className={inp} type="number" step="any" value={depot.location.lat}
-              onChange={(e) => setDepot({ ...depot, location: { ...depot.location, lat: Number(e.target.value) } })} />
+            <input className={inp} type="number" step="any" value={Number.isFinite(depot.location.lat) ? depot.location.lat : ""}
+              onChange={(e) => setDepot({ ...depot, location: { ...depot.location, lat: e.target.value === "" ? Number.NaN : Number(e.target.value) } })} />
           </label>
           <label className="text-sm">Depot longitude
-            <input className={inp} type="number" step="any" value={depot.location.lng}
-              onChange={(e) => setDepot({ ...depot, location: { ...depot.location, lng: Number(e.target.value) } })} />
+            <input className={inp} type="number" step="any" value={Number.isFinite(depot.location.lng) ? depot.location.lng : ""}
+              onChange={(e) => setDepot({ ...depot, location: { ...depot.location, lng: e.target.value === "" ? Number.NaN : Number(e.target.value) } })} />
           </label>
           <label className="text-sm">Vehicle type
             <select className={inp} value={vehicle} onChange={(e) => {
@@ -92,25 +113,23 @@ export default function RoutePlanner({ onRun, loading }: Props) {
           <label className="text-sm">Departure time
             <input className={inp} type="time" value={departure} onChange={(e) => setDeparture(e.target.value)} />
           </label>
-          <label className="text-sm md:col-span-3">Traffic scenario
-            <select className={inp} value={traffic} onChange={(e) => setTraffic(e.target.value as TrafficLevel)}>
-              <option value="low">Low (simulated)</option>
-              <option value="moderate">Moderate (simulated)</option>
-              <option value="heavy">Heavy (simulated)</option>
-            </select>
+          <label className="text-sm md:col-span-3">Time weight (λ): {lambdaWeight.toFixed(1)}
+            <input className={inp} type="range" min={0} max={10} step={0.1} value={lambdaWeight}
+              onChange={(e) => setLambdaWeight(Number(e.target.value))} />
+            <span className="text-xs text-slate-500">Higher values prioritize travel time; 2.0 matches the trained checkpoint.</span>
           </label>
         </div>
       </section>
 
       <section className="rounded-xl border border-slate-200 bg-white p-5">
         <div className="mb-4 flex items-center justify-between">
-          <h2 className="font-semibold">Delivery stops ({stops.length})</h2>
+          <h2 className="font-semibold">Selected delivery stops ({stops.length})</h2>
           <div className="flex gap-2">
             <button type="button" onClick={addStop} className="rounded-md border border-slate-300 px-3 py-1.5 text-sm hover:bg-slate-50">Add stop</button>
             <button type="button" onClick={() => setStops([])} className="rounded-md border border-slate-300 px-3 py-1.5 text-sm hover:bg-slate-50">Clear</button>
           </div>
         </div>
-        {stops.length === 0 && <p className="text-sm text-slate-500">No stops yet. Add at least one delivery stop.</p>}
+        {stops.length === 0 && <p className="text-sm text-slate-500">No stops yet. Add and enter the locations you want routed.</p>}
         <div className="space-y-3">
           {stops.map((st, i) => (
             <div key={st.id} className="grid grid-cols-2 gap-2 rounded-lg border border-slate-100 p-3 md:grid-cols-7">
@@ -118,10 +137,10 @@ export default function RoutePlanner({ onRun, loading }: Props) {
                 <input className={inp} value={st.name} onChange={(e) => updateStop(i, { name: e.target.value })} />
               </label>
               <label className="text-xs text-slate-600">Lat
-                <input className={inp} type="number" step="any" value={st.location.lat} onChange={(e) => updateCoord(i, "lat", e.target.value)} />
+                <input className={inp} type="number" step="any" value={Number.isFinite(st.location.lat) ? st.location.lat : ""} onChange={(e) => updateCoord(i, "lat", e.target.value)} />
               </label>
               <label className="text-xs text-slate-600">Lng
-                <input className={inp} type="number" step="any" value={st.location.lng} onChange={(e) => updateCoord(i, "lng", e.target.value)} />
+                <input className={inp} type="number" step="any" value={Number.isFinite(st.location.lng) ? st.location.lng : ""} onChange={(e) => updateCoord(i, "lng", e.target.value)} />
               </label>
               <label className="text-xs text-slate-600">Load (kg)
                 <input className={inp} type="number" min={0} value={st.load_kg} onChange={(e) => updateStop(i, { load_kg: Number(e.target.value) })} />

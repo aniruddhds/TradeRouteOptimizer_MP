@@ -3,6 +3,7 @@ import unittest
 from fastapi.testclient import TestClient
 
 from backend.app.main import app
+from backend.app.tomtom_routing import CalculatedRoute, Leg
 
 
 REQUEST = {
@@ -27,8 +28,34 @@ REQUEST = {
     ],
     "vehicle": {"type": "van", "capacity_kg": 800},
     "departure_time": "09:00",
-    "traffic": "moderate",
+    "lambda_weight": 2.0,
 }
+
+
+class FakeAgent:
+    training_updates = 3
+
+    def optimize(self, route_request, legs, lambda_weight):
+        self.lambda_weight = lambda_weight
+        return [stop.id for stop in reversed(route_request.stops)]
+
+
+class FakeTomTomRouting:
+    configured = True
+
+    def compute_matrix(self, route_request):
+        ids = ["__depot__", *(stop.id for stop in route_request.stops)]
+        return {
+            (origin, destination): Leg(1.0, 5.0)
+            for origin in ids
+            for destination in ids
+        }
+
+    def compute_route(self, route_request, ordered_stops):
+        return CalculatedRoute(
+            legs=[Leg(1.0, 5.0) for _ in range(len(ordered_stops) + 1)],
+            geometry=[(12.9, 77.6), (13.0, 77.7)],
+        )
 
 
 class RouteApiTests(unittest.TestCase):
@@ -37,6 +64,7 @@ class RouteApiTests(unittest.TestCase):
         self.client.__enter__()
         app.state.optimizer = None
         app.state.model_checkpoint = None
+        app.state.routing_client = None
 
     def tearDown(self) -> None:
         self.client.__exit__(None, None, None)
@@ -47,19 +75,39 @@ class RouteApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             response.json(),
-            {"status": "ok", "model_loaded": False, "model_checkpoint": None},
+            {
+                "status": "ok",
+                "model_loaded": False,
+                "model_checkpoint": None,
+                "live_routing_available": False,
+            },
         )
 
-    def test_compare_returns_baseline_and_honest_unavailable_model(self) -> None:
+    def test_compare_requires_tomtom_configuration(self) -> None:
+        app.state.optimizer = object()
+        response = self.client.post("/api/routes/compare", json=REQUEST)
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("TOMTOM_API_KEY", response.json()["detail"])
+
+    def test_compare_uses_selected_stops_and_reward_weight(self) -> None:
+        agent = FakeAgent()
+        app.state.optimizer = agent
+        app.state.routing_client = FakeTomTomRouting()
+
         response = self.client.post("/api/routes/compare", json=REQUEST)
 
         self.assertEqual(response.status_code, 200)
         body = response.json()
-        self.assertEqual(body["mode"], "unavailable")
-        self.assertIsNone(body["optimized"])
-        self.assertEqual([item["stop_id"] for item in body["baseline"]["sequence"]], ["S1", "S2"])
-        self.assertEqual(len(body["baseline"]["geometry"]), 4)
-        self.assertEqual(body["emission_assumptions"]["kg_co2_per_km"], 0.25)
+        self.assertEqual(body["mode"], "trained")
+        self.assertEqual(
+            [item["stop_id"] for item in body["optimized"]["sequence"]],
+            ["S2", "S1"],
+        )
+        self.assertEqual(body["lambda_weight"], 2.0)
+        self.assertEqual(body["agent_training_updates"], 3)
+        self.assertEqual(body["emission_assumptions"]["kg_co2_per_km"], 2.68)
+        self.assertEqual(agent.lambda_weight, 2.0)
 
     def test_compare_rejects_invalid_coordinates(self) -> None:
         invalid_request = {**REQUEST, "depot": {"name": "Hub", "location": {"lat": 120, "lng": 0}}}

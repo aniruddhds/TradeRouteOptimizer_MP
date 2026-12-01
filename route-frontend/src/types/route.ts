@@ -1,7 +1,6 @@
 // Shared contract between frontend and FastAPI backend.
 // The backend's Pydantic schemas must produce exactly these shapes.
 
-export type TrafficLevel = "low" | "moderate" | "heavy";
 export type VehicleType = "van" | "small_truck" | "ev_van";
 export type ResultMode = "demo" | "trained" | "unavailable";
 
@@ -35,7 +34,7 @@ export interface RouteRequest {
   stops: Stop[];
   vehicle: VehicleSpec;
   departure_time: string; // "HH:MM"
-  traffic: TrafficLevel;
+  lambda_weight: number;
 }
 
 export interface StopArrival {
@@ -63,6 +62,8 @@ export interface CompareResponse {
   model_status: string;
   baseline: RouteResult;
   optimized: RouteResult | null; // null when no trained model is available
+  lambda_weight: number;
+  agent_training_updates: number;
   emission_assumptions: { kg_co2_per_km: number; note: string };
 }
 
@@ -70,6 +71,7 @@ export interface HealthResponse {
   status: string;
   model_loaded: boolean;
   model_checkpoint: string | null;
+  live_routing_available: boolean;
 }
 
 export interface RouteService {

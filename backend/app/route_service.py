@@ -1,12 +1,8 @@
-from math import asin, cos, radians, sin, sqrt
 from time import perf_counter
 
-from .schemas import LatLng, RouteRequest, RouteResult, Stop
-
-SPEED_KMH = {"low": 30, "moderate": 20, "heavy": 12}
-KG_CO2_PER_KM = 0.25
-ROAD_FACTOR = 1.3
-SERVICE_MIN = 5
+from .online_agent import CO2_PER_KM, LOAD_WEIGHT, SERVICE_MINUTES
+from .schemas import RouteRequest, RouteResult, Stop
+from .tomtom_routing import CalculatedRoute
 
 
 def _minutes(time_text: str) -> int:
@@ -15,42 +11,36 @@ def _minutes(time_text: str) -> int:
 
 
 def _format_minutes(value: float) -> str:
-    hours = int(value // 60)
-    minutes = round(value % 60)
-    return f"{hours:02d}:{minutes:02d}"
+    total_minutes = round(value) % (24 * 60)
+    return f"{total_minutes // 60:02d}:{total_minutes % 60:02d}"
 
 
-def _round(value: float, digits: int = 2) -> float:
-    return round(value, digits)
-
-
-def _haversine_km(a: LatLng, b: LatLng) -> float:
-    earth_radius_km = 6371
-    lat1, lng1 = radians(a.lat), radians(a.lng)
-    lat2, lng2 = radians(b.lat), radians(b.lng)
-    delta_lat = lat2 - lat1
-    delta_lng = lng2 - lng1
-    arc = sin(delta_lat / 2) ** 2 + cos(lat1) * cos(lat2) * sin(delta_lng / 2) ** 2
-    return 2 * earth_radius_km * asin(sqrt(arc))
-
-
-def evaluate_route(label: str, stops: list[Stop], request: RouteRequest) -> RouteResult:
+def evaluate_route(
+    label: str,
+    stops: list[Stop],
+    request: RouteRequest,
+    route: CalculatedRoute,
+) -> RouteResult:
     started = perf_counter()
-    speed = SPEED_KMH[request.traffic]
-    start_minute = _minutes(request.departure_time)
-    clock = start_minute
-    distance_km = 0.0
-    cumulative_load_kg = 0.0
-    capacity_violations = 0
-    on_time_count = 0
-    previous = request.depot.location
-    sequence = []
-    geometry = [(previous.lat, previous.lng)]
+    if len(route.legs) != len(stops) + 1:
+        raise ValueError("A calculated route must include each stop and the return leg.")
 
-    for stop in stops:
-        leg_km = _haversine_km(previous, stop.location) * ROAD_FACTOR
-        distance_km += leg_km
-        clock += (leg_km / speed) * 60
+    start_minute = _minutes(request.departure_time)
+    clock = float(start_minute)
+    remaining_load = sum(stop.load_kg for stop in stops)
+    on_time_count = 0
+    distance_km = 0.0
+    co2_kg = 0.0
+    sequence = []
+
+    for stop, leg in zip(stops, route.legs[:-1], strict=True):
+        distance_km += leg.distance_km
+        co2_kg += (
+            CO2_PER_KM
+            * leg.distance_km
+            * (1 + LOAD_WEIGHT * remaining_load / request.vehicle.capacity_kg)
+        )
+        clock += leg.duration_min
         on_time = clock <= _minutes(stop.window_end)
         on_time_count += int(on_time)
         sequence.append(
@@ -61,30 +51,25 @@ def evaluate_route(label: str, stops: list[Stop], request: RouteRequest) -> Rout
                 "on_time": on_time,
             }
         )
-        clock += SERVICE_MIN
-        cumulative_load_kg += stop.load_kg
-        if cumulative_load_kg > request.vehicle.capacity_kg:
-            capacity_violations += 1
-        geometry.append((stop.location.lat, stop.location.lng))
-        previous = stop.location
+        clock += max(_minutes(stop.window_start) - clock, 0) + SERVICE_MINUTES
+        remaining_load -= stop.load_kg
 
-    return_leg_km = _haversine_km(previous, request.depot.location) * ROAD_FACTOR
-    distance_km += return_leg_km
-    clock += (return_leg_km / speed) * 60
-    geometry.append((request.depot.location.lat, request.depot.location.lng))
+    return_leg = route.legs[-1]
+    distance_km += return_leg.distance_km
+    co2_kg += CO2_PER_KM * return_leg.distance_km
+    clock += return_leg.duration_min
+    capacity_violations = int(
+        sum(stop.load_kg for stop in stops) > request.vehicle.capacity_kg
+    )
 
     return RouteResult(
         label=label,
         sequence=sequence,
-        geometry=geometry,
-        total_distance_km=_round(distance_km),
-        total_time_min=_round(clock - start_minute, 1),
-        co2_kg=_round(distance_km * KG_CO2_PER_KM),
-        on_time_rate=_round(on_time_count / len(stops), 3) if stops else 0,
+        geometry=route.geometry,
+        total_distance_km=round(distance_km, 2),
+        total_time_min=round(clock - start_minute, 1),
+        co2_kg=round(co2_kg, 2),
+        on_time_rate=round(on_time_count / len(stops), 3) if stops else 0,
         capacity_violations=capacity_violations,
-        runtime_ms=_round((perf_counter() - started) * 1000),
+        runtime_ms=round((perf_counter() - started) * 1000, 2),
     )
-
-
-def build_baseline(request: RouteRequest) -> RouteResult:
-    return evaluate_route("Baseline (input order)", request.stops, request)

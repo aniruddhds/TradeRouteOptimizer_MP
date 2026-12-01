@@ -1,16 +1,21 @@
 # FastAPI backend
 
-The API implements the contracts already used by the frontend:
+The backend runs the supplied Stable-Baselines3 PPO checkpoint
+`TrainedModel/drl_scratch_lam2.0` and uses its per-stop actor weights to
+initialize a compatible PPO agent. For every submitted route, the agent samples
+episodes from the selected stops and TomTom's live traffic-aware route matrix,
+updates its policy using
+`reward = -(CO2 + lambda_weight * time + deadline/capacity penalties)`, then
+returns the learned stop order. The default time weight is `2.0`; users can
+tune it in the planner. Updated actor/critic and optimizer state is persisted
+under `backend/.agent_state/` and does not overwrite the supplied checkpoint.
 
-- `GET /api/health`
-- `POST /api/routes/compare`
+The agent only receives stops submitted in the request. The LPG, last-mile, and
+traffic datasets are not used as route templates or to fill in locations.
+Live TomTom traffic comes from TomTom's Routing API (`traffic=true`), using the
+same API key as route calculations.
 
-The route baseline uses the same documented placeholder assumptions as the
-frontend mock. It does not claim that a trained model is loaded. Until a model
-checkpoint and matching adapter are configured, `optimized` is `null` and the
-response mode is `unavailable`.
-
-## Run locally
+## Configure and run
 
 From the repository root in PowerShell:
 
@@ -18,12 +23,28 @@ From the repository root in PowerShell:
 python -m venv backend\.venv
 backend\.venv\Scripts\Activate.ps1
 python -m pip install -r backend\requirements.txt
-Copy-Item backend\.env.example backend\.env
-python -m uvicorn app.main:app --app-dir backend --reload --host 127.0.0.1 --port 8000
+if (-not (Test-Path backend\.env)) { Copy-Item backend\.env.example backend\.env }
 ```
 
-In `route-frontend\.env`, set `VITE_DATA_SOURCE=api` to make the existing UI use
-this backend. Its API URL remains `http://localhost:8000`.
+Set `TOMTOM_API_KEY` in `backend\.env` using the key from your TomTom Developer
+account. The backend uses that single key for TomTom Routing and Batch Routing;
+the route requests include TomTom live traffic. Do not put the key in frontend
+environment variables or commit it. The model path defaults to the provided
+λ=2.0 checkpoint and can be overridden with `ROUTE_MODEL_PATH`.
+
+```env
+TOMTOM_API_KEY=your_tomtom_api_key
+```
+
+Run both the API and frontend together from the repository root:
+
+```powershell
+npm run dev
+```
+
+The app is at `http://localhost:5173`, and the API is at
+`http://localhost:8000`. The planner starts with no preset route; enter the
+depot and stops, coordinates, loads, time windows, vehicle, and departure time.
 
 Run backend tests from the repository root:
 
@@ -31,31 +52,24 @@ Run backend tests from the repository root:
 python -m unittest discover -s backend\tests
 ```
 
-## Dataset and model files
+## Routing and emissions
 
-The Kaggle archive stays outside this repository and is never extracted or
-modified by the backend. The example `ROUTE_DATA_ARCHIVE` path points to
-`lastmile_data.zip` beside the repository. The archive contains the large
-`package_data.json`, `route_data.json`, and `travel_times.json` datasets along
-with evaluation data. The backend passes the archive path to an adapter; it
-does not load the datasets into memory itself.
+`POST /api/routes/compare` requests live traffic-aware pairwise route costs
+through TomTom's synchronous Batch Routing API, then requests road geometry
+for the selected-order baseline and PPO order from TomTom's Calculate Route
+API. Both use the same `TOMTOM_API_KEY`. The PPO model chooses the stop order;
+TomTom does not optimize its waypoints. The comparison returns road distance,
+traffic-aware durations, delivery-window results, and road geometry for both.
+TomTom synchronous batches allow up to 100 route calculations; a route with
+many stops may need multiple batches and consume the corresponding API quota.
 
-The trained checkpoint is not in this workspace yet. After downloading it,
-set `ROUTE_MODEL_PATH` in `backend\.env` to its location, and set
-`ROUTE_MODEL_ADAPTER` to a Python factory in `module.path:factory_name` form.
-The factory contract is:
+Emissions use the same training metric as the supplied model: `2.68 kg
+CO2/km`, scaled by normalized remaining payload (`1 + 0.5 * load_fraction`).
+This is an estimate, not a vehicle-specific measured factor. The reward also
+subtracts 100 per missed delivery window and 100 when total delivered load
+exceeds vehicle capacity.
 
-```python
-def build_optimizer(checkpoint_path, dataset_archive):
-    # Load the checkpoint and any required dataset/preprocessing state here.
-    def optimize(route_request):
-        # Return every input stop ID exactly once, in the model's chosen order.
-        return [stop.id for stop in route_request.stops]
-
-    return optimize
-```
-
-The adapter is intentionally not preselected: the model algorithm, checkpoint
-format, observation preprocessing, and action mapping were not provided. This
-avoids loading the checkpoint incorrectly or presenting a heuristic as trained
-DRL output.
+Live routing requires a configured TomTom API key with access to Routing and
+Batch Routing. Without it, `/api/health` reports `live_routing_available:
+false` and route comparison returns HTTP 503; the API does not silently
+substitute synthetic traffic or a canned route.

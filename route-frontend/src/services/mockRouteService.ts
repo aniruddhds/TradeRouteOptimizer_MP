@@ -17,7 +17,7 @@ export const DEMO_STOPS: Stop[] = [
 ];
 
 // Transparent placeholder assumptions (documented, not measured).
-const SPEED_KMH: Record<string, number> = { low: 30, moderate: 20, heavy: 12 };
+const SPEED_KMH = 20;
 const KG_CO2_PER_KM = 0.25;
 const ROAD_FACTOR = 1.3;     // straight-line to approximate road distance
 const SERVICE_MIN = 5;       // minutes per stop
@@ -36,7 +36,7 @@ function haversineKm(a: LatLng, b: LatLng): number {
 
 function evaluate(label: string, order: Stop[], req: RouteRequest): RouteResult {
   const t0 = performance.now();
-  const speed = SPEED_KMH[req.traffic];
+  const speed = SPEED_KMH;
   const start = toMin(req.departure_time);
   let clock = start, km = 0, load = 0, violations = 0, onTime = 0, prev = req.depot.location;
   const sequence: RouteResult["sequence"] = [];
@@ -91,7 +91,7 @@ function nearestNeighbour(depot: { location: LatLng }, stops: Stop[]): Stop[] {
 // nearest-neighbour heuristic, clearly labelled as a placeholder.
 export const mockRouteService: RouteService = {
   async health(): Promise<HealthResponse> {
-    return { status: "ok (mock)", model_loaded: false, model_checkpoint: null };
+    return { status: "ok (mock)", model_loaded: false, model_checkpoint: null, live_routing_available: false };
   },
   async compare(req: RouteRequest): Promise<CompareResponse> {
     await delay(600);
@@ -100,6 +100,8 @@ export const mockRouteService: RouteService = {
       model_status: "Demo mode: no trained PPO checkpoint connected",
       baseline: evaluate("Baseline (input order)", req.stops, req),
       optimized: evaluate("Heuristic placeholder (nearest neighbour)", nearestNeighbour(req.depot, req.stops), req),
+      lambda_weight: req.lambda_weight,
+      agent_training_updates: 0,
       emission_assumptions: {
         kg_co2_per_km: KG_CO2_PER_KM,
         note: "Placeholder assumption for a light delivery van; replace with documented model values.",
