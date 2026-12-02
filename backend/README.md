@@ -6,14 +6,17 @@ initialize a compatible PPO agent. For every submitted route, the agent samples
 episodes from the selected stops and TomTom's live traffic-aware route matrix,
 updates its policy using
 `reward = -(CO2 + lambda_weight * time + deadline/capacity penalties)`, then
-returns the learned stop order. The default time weight is `2.0`; users can
-tune it in the planner. Updated actor/critic and optimizer state is persisted
-under `backend/.agent_state/` and does not overwrite the supplied checkpoint.
+searches for a lower-emission feasible route. Search is exact through 10 stops;
+for 11–25 stops it uses a 512-state diverse beam search along with PPO samples.
+The default time weight is `2.0`; users can tune it in the planner. Updated
+actor/critic and optimizer state is persisted under `backend/.agent_state/` and
+does not overwrite the supplied checkpoint.
 
 The agent only receives stops submitted in the request. The LPG, last-mile, and
 traffic datasets are not used as route templates or to fill in locations.
 Live TomTom traffic comes from TomTom's Routing API (`traffic=true`), using the
 same API key as route calculations.
+Each request samples 128 PPO route candidates before updating the policy.
 
 ## Configure and run
 
@@ -56,12 +59,22 @@ python -m unittest discover -s backend\tests
 
 `POST /api/routes/compare` requests live traffic-aware pairwise route costs
 through TomTom's synchronous Batch Routing API, then requests road geometry
-for the selected-order baseline and PPO order from TomTom's Calculate Route
-API. Both use the same `TOMTOM_API_KEY`. The PPO model chooses the stop order;
-TomTom does not optimize its waypoints. The comparison returns road distance,
-traffic-aware durations, delivery-window results, and road geometry for both.
-TomTom synchronous batches allow up to 100 route calculations; a route with
-many stops may need multiple batches and consume the corresponding API quota.
+for both routes from TomTom's Calculate Route API. The traditional baseline
+greedily chooses the nearest stop that can still meet its delivery-window end,
+using the live matrix from the depot and subsequent stops; if no remaining stop
+can meet its window, it chooses the nearest remaining stop. The optimizer
+minimizes the configured CO2-plus-time reward subject to a strict CO2 improvement
+over the traditional baseline, all delivery windows, and vehicle capacity. For
+up to 10 stops, branch-and-bound search finds the best route under the live
+matrix and configured reward. For 11–25 stops, the bounded beam search explores
+up to 512 partial routes per layer and does not guarantee a global optimum. The
+final TomTom route is checked again against those requirements. If no candidate
+passes, the API returns `optimized: null` and shows only the traditional route;
+it never falls back to a worse PPO route. Both routes use the same
+`TOMTOM_API_KEY`. The comparison returns distance, traffic-aware duration,
+delivery-window results, and road geometry for both. Synchronous batches allow
+up to 100 route calculations; a route with many stops may need multiple batches
+and consume the corresponding API quota.
 
 Emissions use the same training metric as the supplied model: `2.68 kg
 CO2/km`, scaled by normalized remaining payload (`1 + 0.5 * load_fraction`).

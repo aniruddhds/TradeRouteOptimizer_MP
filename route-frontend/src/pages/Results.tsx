@@ -1,8 +1,8 @@
-import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import RouteMap from "../components/RouteMap";
 import type { CompareResponse, RouteRequest, RouteResult } from "../types/route";
 
-const BASE_COLOR = "#94a3b8";
+const BASE_COLOR = "#dc2626";
 const OPT_COLOR = "#16a34a";
 
 // Improvement for lower-is-better metrics: (Baseline - Optimized) / Baseline × 100.
@@ -12,7 +12,7 @@ const fmtPct = (v: number | null) => (v === null ? "n/a" : `${v >= 0 ? "+" : ""}
 
 const METRICS: { key: keyof RouteResult; label: string; lowerIsBetter: boolean; digits: number }[] = [
   { key: "total_distance_km", label: "Total distance (km)", lowerIsBetter: true, digits: 2 },
-  { key: "total_time_min", label: "Travel + service time (min)", lowerIsBetter: true, digits: 1 },
+  { key: "total_time_min", label: "Total route time (min)", lowerIsBetter: true, digits: 1 },
   { key: "co2_kg", label: "Estimated CO₂ (kg)", lowerIsBetter: true, digits: 2 },
   { key: "on_time_rate", label: "On-time deliveries", lowerIsBetter: false, digits: 0 },
   { key: "capacity_violations", label: "Capacity violations", lowerIsBetter: true, digits: 0 },
@@ -27,6 +27,12 @@ const CHARTS = [
 
 const fmtVal = (m: (typeof METRICS)[number], v: number) =>
   m.key === "on_time_rate" ? `${(v * 100).toFixed(0)}%` : v.toFixed(m.digits);
+
+const difference = (traditional: number, optimized: number, unit: string, digits: number) => {
+  const saved = traditional - optimized;
+  if (Math.abs(saved) < 0.005) return `No change`;
+  return `${Math.abs(saved).toFixed(digits)} ${unit} ${saved > 0 ? "less" : "more"}`;
+};
 
 interface Props {
   req: RouteRequest | null;
@@ -50,6 +56,11 @@ export default function Results({ req, res, loading }: Props) {
   const base = res.baseline;
   const opt = res.optimized;
   const current = opt ?? base;
+  const optimizedIsGreener = Boolean(opt && opt.co2_kg < base.co2_kg);
+  const baselineName = res.mode === "trained" ? "traditional nearest-stop route" : "demo baseline";
+  const optimizedName = res.mode === "trained"
+    ? optimizedIsGreener ? "PPO route with lower estimated CO₂" : "PPO route (no lower-CO₂ candidate found this run)"
+    : "mock heuristic route";
   const badge =
     res.mode === "trained" ? ["Trained PPO model", "bg-green-100 text-green-800"]
     : res.mode === "demo" ? ["Demo mode: not a trained model", "bg-amber-100 text-amber-800"]
@@ -74,12 +85,30 @@ export default function Results({ req, res, loading }: Props) {
         <Card label="Stops" value={String(req.stops.length)} />
         <Card label={`Distance (${opt ? "optimized" : "baseline"})`} value={`${current.total_distance_km.toFixed(1)} km`} />
         <Card label="Estimated time" value={`${current.total_time_min.toFixed(0)} min`} />
-        <Card label="CO₂ reduction (estimated)" value={fmtPct(co2Gain)} hint={opt ? undefined : "No optimized route available"} />
+        <Card label="CO₂ reduction (estimated)" value={fmtPct(co2Gain)} hint={opt ? undefined : "No qualifying alternative"} />
       </div>
+
+      {!opt && res.mode === "trained" && (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">
+          No PPO route met all three requirements: lower estimated CO₂, every delivery
+          within its time window, and vehicle capacity not exceeded. Only the traditional
+          route is shown.
+        </div>
+      )}
+
+      {opt && (
+        <section className="grid gap-3 md:grid-cols-3">
+          <Card label="CO₂ vs traditional route" value={difference(base.co2_kg, opt.co2_kg, "kg", 2)} />
+          <Card label="Time vs traditional route" value={difference(base.total_time_min, opt.total_time_min, "min", 1)} />
+          <Card label="Distance vs traditional route" value={difference(base.total_distance_km, opt.total_distance_km, "km", 2)} />
+        </section>
+      )}
 
       <RouteMap depot={req.depot.location} stops={req.stops} routes={routes} />
       <p className="text-xs text-slate-500">
-        Grey dashed line: baseline. Green line: optimized. Emissions use {res.emission_assumptions.kg_co2_per_km} kg CO₂/km. {res.emission_assumptions.note}
+        <span className="font-medium text-red-700">Red:</span> {baselineName} ·{" "}
+        {opt && <><span className="font-medium text-green-700">Green:</span> {optimizedName}. </>}
+        Emissions use {res.emission_assumptions.kg_co2_per_km} kg CO₂/km. {res.emission_assumptions.note}
       </p>
 
       <section className="rounded-xl border border-slate-200 bg-white p-5">
@@ -118,14 +147,18 @@ export default function Results({ req, res, loading }: Props) {
             <div className="h-48">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={[
-                  { name: "Baseline", value: base[c.key] },
-                  { name: "Optimized", value: opt ? opt[c.key] : 0 },
+                  { name: "Traditional", value: base[c.key] },
+                  ...(opt ? [{ name: "PPO", value: opt[c.key] }] : []),
                 ]}>
                   <CartesianGrid strokeDasharray="3 3" vertical={false} />
                   <XAxis dataKey="name" />
                   <YAxis />
                   <Tooltip />
-                  <Bar dataKey="value" fill={OPT_COLOR} />
+                  <Bar dataKey="value">
+                    {[base[c.key], opt ? opt[c.key] : 0].map((_, index) => (
+                      <Cell key={index} fill={index === 0 ? BASE_COLOR : OPT_COLOR} />
+                    ))}
+                  </Bar>
                 </BarChart>
               </ResponsiveContainer>
             </div>

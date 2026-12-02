@@ -2,6 +2,7 @@ import io
 import os
 import threading
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
@@ -17,10 +18,23 @@ DEADLINE_PENALTY = 100.0
 CAPACITY_PENALTY = 100.0
 CO2_PER_KM = 2.68
 LOAD_WEIGHT = 0.5
-ONLINE_EPISODES = 32
+ONLINE_EPISODES = 128
 PPO_EPOCHS = 4
 CLIP_EPSILON = 0.2
 SERVICE_MINUTES = 5.0
+EXACT_SEARCH_STOP_LIMIT = 10
+BEAM_WIDTH = 512
+
+
+@dataclass(frozen=True)
+class _SearchState:
+    order: tuple[str, ...]
+    current_id: str
+    elapsed: float
+    remaining_load: float
+    co2_kg: float
+    objective: float
+    remaining_indices: tuple[int, ...]
 
 
 class StopScorer(nn.Module):
@@ -92,11 +106,31 @@ class OnlinePPOAgent:
         route_request: RouteRequest,
         legs: Mapping[tuple[str, str], tuple[float, float]],
         lambda_weight: float,
-    ) -> list[str]:
+        baseline_stop_ids: list[str],
+    ) -> list[str] | None:
         with self._lock:
-            self._train(route_request, legs, lambda_weight)
+            candidates = self._train(route_request, legs, lambda_weight)
             self._save_online_state()
-            return self._select_route(route_request, legs)
+            if sum(stop.load_kg for stop in route_request.stops) > route_request.vehicle.capacity_kg:
+                return None
+            baseline_co2 = self._route_co2(
+                route_request, legs, baseline_stop_ids
+            )
+            if len(route_request.stops) <= EXACT_SEARCH_STOP_LIMIT:
+                return self._search_exact(
+                    route_request,
+                    legs,
+                    lambda_weight,
+                    baseline_co2,
+                    [stop_ids for stop_ids, _ in candidates],
+                )
+            return self._search_beam(
+                route_request,
+                legs,
+                lambda_weight,
+                baseline_co2,
+                [stop_ids for stop_ids, _ in candidates],
+            )
 
     def _features(
         self,
@@ -207,14 +241,16 @@ class OnlinePPOAgent:
         request: RouteRequest,
         legs: Mapping[tuple[str, str], tuple[float, float]],
         lambda_weight: float,
-    ) -> None:
-        trajectories = [
-            self._rollout(request, legs, lambda_weight)[0]
+    ) -> list[tuple[list[str], float]]:
+        rollouts = [
+            self._rollout(request, legs, lambda_weight)
             for _ in range(ONLINE_EPISODES)
         ]
+        trajectories = [rollout[0] for rollout in rollouts]
+        candidates = [(rollout[1], rollout[2]) for rollout in rollouts]
         batches = [transition for episode in trajectories for transition in episode]
         if not batches:
-            return
+            return candidates
         features = torch.stack([item["features"] for item in batches])
         masks = torch.stack([item["mask"] for item in batches])
         states = torch.stack([item["state"] for item in batches])
@@ -271,43 +307,388 @@ class OnlinePPOAgent:
         self.scorer.eval()
         self.critic.eval()
         self.training_updates += 1
+        return candidates
 
-    def _select_route(
+    def _route_co2(
         self,
         request: RouteRequest,
         legs: Mapping[tuple[str, str], tuple[float, float]],
-    ) -> list[str]:
-        visited = np.zeros(len(request.stops), dtype=bool)
+        stop_ids: list[str],
+    ) -> float:
+        stops_by_id = {stop.id: stop for stop in request.stops}
+        remaining_load = sum(stop.load_kg for stop in request.stops)
+        current_id = "__depot__"
+        total_co2 = 0.0
+        for stop_id in stop_ids:
+            stop = stops_by_id[stop_id]
+            distance, _ = legs[(current_id, stop_id)]
+            total_co2 += CO2_PER_KM * distance * (
+                1 + LOAD_WEIGHT * remaining_load / request.vehicle.capacity_kg
+            )
+            remaining_load -= stop.load_kg
+            current_id = stop_id
+        return_leg_distance, _ = legs[(current_id, "__depot__")]
+        return total_co2 + CO2_PER_KM * return_leg_distance
+
+    def _route_cost_and_co2(
+        self,
+        request: RouteRequest,
+        legs: Mapping[tuple[str, str], tuple[float, float]],
+        stop_ids: list[str],
+        lambda_weight: float,
+    ) -> tuple[float, float] | None:
+        if (
+            len(stop_ids) != len(request.stops)
+            or set(stop_ids) != {stop.id for stop in request.stops}
+        ):
+            return None
+        if sum(stop.load_kg for stop in request.stops) > request.vehicle.capacity_kg:
+            return None
+
+        stops_by_id = {stop.id: stop for stop in request.stops}
         current_id = "__depot__"
         elapsed = 0.0
-        route = []
-        self.scorer.eval()
-        with torch.no_grad():
-            while not visited.all():
-                features = self._features(request, legs, current_id, elapsed, visited)
-                mask = np.ones(NODE_LIMIT, dtype=bool)
-                mask[: len(visited)] = visited
-                logits = self.scorer(torch.from_numpy(features)).masked_fill(
-                    torch.from_numpy(mask), -1e9
+        departure = _minutes(request.departure_time)
+        total_co2 = 0.0
+        objective = 0.0
+        remaining_load = sum(stop.load_kg for stop in request.stops)
+        for stop_id in stop_ids:
+            stop = stops_by_id[stop_id]
+            distance, duration = legs[(current_id, stop_id)]
+            arrival = elapsed + duration
+            if departure + arrival > _minutes(stop.window_end):
+                return None
+            waiting = max(
+                _minutes(stop.window_start) - departure - arrival, 0
+            )
+            edge_co2 = CO2_PER_KM * distance * (
+                1 + LOAD_WEIGHT * remaining_load / request.vehicle.capacity_kg
+            )
+            total_co2 += edge_co2
+            objective += edge_co2 + lambda_weight * (
+                duration + waiting + SERVICE_MINUTES
+            )
+            elapsed = arrival + waiting + SERVICE_MINUTES
+            remaining_load -= stop.load_kg
+            current_id = stop_id
+        return_distance, return_duration = legs[(current_id, "__depot__")]
+        total_co2 += CO2_PER_KM * return_distance
+        objective += CO2_PER_KM * return_distance + lambda_weight * return_duration
+        return total_co2, objective
+
+    def _search_exact(
+        self,
+        request: RouteRequest,
+        legs: Mapping[tuple[str, str], tuple[float, float]],
+        lambda_weight: float,
+        baseline_co2: float,
+        sampled_orders: list[list[str]] | None = None,
+    ) -> list[str] | None:
+        stops = request.stops
+        departure = _minutes(request.departure_time)
+        best_order: list[str] | None = None
+        best_objective = float("inf")
+        co2_limit = baseline_co2 - 1e-6
+        for stop_ids in sampled_orders or []:
+            result = self._route_cost_and_co2(
+                request, legs, stop_ids, lambda_weight
+            )
+            if (
+                result is not None
+                and result[0] < co2_limit
+                and result[1] < best_objective
+            ):
+                best_order = stop_ids
+                best_objective = result[1]
+
+        def visit(
+            current_id: str,
+            elapsed: float,
+            remaining_indices: tuple[int, ...],
+            remaining_load: float,
+            co2_so_far: float,
+            objective_so_far: float,
+            order: list[str],
+        ) -> None:
+            nonlocal best_order, best_objective
+            if co2_so_far >= co2_limit or objective_so_far >= best_objective:
+                return
+            co2_lower_bound = self._co2_lower_bound(
+                request,
+                legs,
+                current_id,
+                remaining_indices,
+                remaining_load,
+            )
+            if co2_so_far + co2_lower_bound >= co2_limit:
+                return
+            minimum_travel_time = self._time_lower_bound(
+                request,
+                legs,
+                current_id,
+                remaining_indices,
+            )
+            objective_lower_bound = co2_lower_bound + (
+                lambda_weight * minimum_travel_time
+            )
+            if objective_so_far + objective_lower_bound >= best_objective:
+                return
+            if not remaining_indices:
+                distance, duration = legs[(current_id, "__depot__")]
+                total_co2 = co2_so_far + CO2_PER_KM * distance
+                objective = (
+                    objective_so_far
+                    + CO2_PER_KM * distance
+                    + lambda_weight * duration
                 )
-                index = int(logits.argmax().item())
-                stop = request.stops[index]
-                duration = legs[(current_id, stop.id)][1]
+                if total_co2 < co2_limit and objective < best_objective:
+                    best_order = list(order)
+                    best_objective = objective
+                return
+
+            choices = sorted(
+                remaining_indices,
+                key=lambda index: (
+                    legs[(current_id, stops[index].id)][0],
+                    legs[(current_id, stops[index].id)][1],
+                    _minutes(stops[index].window_end),
+                ),
+            )
+            for index in choices:
+                stop = stops[index]
+                distance, duration = legs[(current_id, stop.id)]
                 arrival = elapsed + duration
-                elapsed = (
-                    arrival
-                    + max(
-                        _minutes(stop.window_start)
-                        - _minutes(request.departure_time)
-                        - arrival,
-                        0,
-                    )
-                    + SERVICE_MINUTES
+                if departure + arrival > _minutes(stop.window_end):
+                    continue
+                waiting = max(
+                    _minutes(stop.window_start) - departure - arrival, 0
                 )
-                visited[index] = True
-                route.append(stop.id)
-                current_id = stop.id
-        return route
+                edge_co2 = CO2_PER_KM * distance * (
+                    1 + LOAD_WEIGHT * remaining_load / request.vehicle.capacity_kg
+                )
+                if co2_so_far + edge_co2 >= co2_limit:
+                    continue
+                next_objective = objective_so_far + edge_co2 + lambda_weight * (
+                    duration + waiting + SERVICE_MINUTES
+                )
+                if next_objective >= best_objective:
+                    continue
+                order.append(stop.id)
+                visit(
+                    stop.id,
+                    arrival + waiting + SERVICE_MINUTES,
+                    tuple(candidate for candidate in remaining_indices if candidate != index),
+                    remaining_load - stop.load_kg,
+                    co2_so_far + edge_co2,
+                    next_objective,
+                    order,
+                )
+                order.pop()
+
+        visit(
+            "__depot__",
+            0.0,
+            tuple(range(len(stops))),
+            sum(stop.load_kg for stop in stops),
+            0.0,
+            0.0,
+            [],
+        )
+        return best_order
+
+    def _co2_lower_bound(
+        self,
+        request: RouteRequest,
+        legs: Mapping[tuple[str, str], tuple[float, float]],
+        current_id: str,
+        remaining_indices: tuple[int, ...],
+        remaining_load: float,
+    ) -> float:
+        if not remaining_indices:
+            return CO2_PER_KM * legs[(current_id, "__depot__")][0]
+
+        remaining_stops = [request.stops[index] for index in remaining_indices]
+        first_leg_distance = min(
+            legs[(current_id, stop.id)][0] for stop in remaining_stops
+        )
+        return_leg_distance = min(
+            legs[(stop.id, "__depot__")][0] for stop in remaining_stops
+        )
+        transition_distance = 0.0
+        if len(remaining_stops) > 1:
+            transition_distance = min(
+                legs[(origin.id, destination.id)][0]
+                for origin in remaining_stops
+                for destination in remaining_stops
+                if origin.id != destination.id
+            )
+
+        loads = sorted(
+            (stop.load_kg for stop in remaining_stops), reverse=True
+        )
+        lower_bound = return_leg_distance
+        for position in range(len(remaining_stops)):
+            minimum_remaining_load = max(
+                remaining_load - sum(loads[:position]), 0.0
+            )
+            minimum_distance = (
+                first_leg_distance
+                if position == 0
+                else transition_distance
+            )
+            lower_bound += minimum_distance * (
+                1
+                + LOAD_WEIGHT
+                * minimum_remaining_load
+                / request.vehicle.capacity_kg
+            )
+        return CO2_PER_KM * lower_bound
+
+    def _time_lower_bound(
+        self,
+        request: RouteRequest,
+        legs: Mapping[tuple[str, str], tuple[float, float]],
+        current_id: str,
+        remaining_indices: tuple[int, ...],
+    ) -> float:
+        if not remaining_indices:
+            return legs[(current_id, "__depot__")][1]
+        remaining_stops = [request.stops[index] for index in remaining_indices]
+        minimum_travel_time = min(
+            legs[(current_id, stop.id)][1] for stop in remaining_stops
+        )
+        if len(remaining_stops) > 1:
+            minimum_travel_time += (len(remaining_stops) - 1) * min(
+                legs[(origin.id, destination.id)][1]
+                for origin in remaining_stops
+                for destination in remaining_stops
+                if origin.id != destination.id
+            )
+        minimum_travel_time += min(
+            legs[(stop.id, "__depot__")][1] for stop in remaining_stops
+        )
+        return minimum_travel_time + len(remaining_stops) * SERVICE_MINUTES
+
+    def _search_beam(
+        self,
+        request: RouteRequest,
+        legs: Mapping[tuple[str, str], tuple[float, float]],
+        lambda_weight: float,
+        baseline_co2: float,
+        sampled_orders: list[list[str]],
+    ) -> list[str] | None:
+        stops = request.stops
+        departure = _minutes(request.departure_time)
+        co2_limit = baseline_co2 - 1e-6
+        best_order: list[str] | None = None
+        best_objective = float("inf")
+
+        for stop_ids in sampled_orders:
+            result = self._route_cost_and_co2(
+                request, legs, stop_ids, lambda_weight
+            )
+            if result is not None and result[0] < co2_limit and result[1] < best_objective:
+                best_order = stop_ids
+                best_objective = result[1]
+
+        beam = [
+            _SearchState(
+                order=(),
+                current_id="__depot__",
+                elapsed=0.0,
+                remaining_load=sum(stop.load_kg for stop in stops),
+                co2_kg=0.0,
+                objective=0.0,
+                remaining_indices=tuple(range(len(stops))),
+            )
+        ]
+        while beam:
+            expanded = []
+            for state in beam:
+                for index in state.remaining_indices:
+                    stop = stops[index]
+                    distance, duration = legs[(state.current_id, stop.id)]
+                    arrival = state.elapsed + duration
+                    if departure + arrival > _minutes(stop.window_end):
+                        continue
+                    waiting = max(
+                        _minutes(stop.window_start) - departure - arrival, 0
+                    )
+                    edge_co2 = CO2_PER_KM * distance * (
+                        1
+                        + LOAD_WEIGHT
+                        * state.remaining_load
+                        / request.vehicle.capacity_kg
+                    )
+                    next_co2 = state.co2_kg + edge_co2
+                    if next_co2 >= co2_limit:
+                        continue
+                    next_objective = state.objective + edge_co2 + lambda_weight * (
+                        duration + waiting + SERVICE_MINUTES
+                    )
+                    if next_objective >= best_objective:
+                        continue
+                    next_order = (*state.order, stop.id)
+                    next_indices = tuple(
+                        candidate
+                        for candidate in state.remaining_indices
+                        if candidate != index
+                    )
+                    next_elapsed = arrival + waiting + SERVICE_MINUTES
+                    next_load = state.remaining_load - stop.load_kg
+                    if not next_indices:
+                        return_distance, return_duration = legs[
+                            (stop.id, "__depot__")
+                        ]
+                        total_co2 = next_co2 + CO2_PER_KM * return_distance
+                        objective = (
+                            next_objective
+                            + CO2_PER_KM * return_distance
+                            + lambda_weight * return_duration
+                        )
+                        if total_co2 < co2_limit and objective < best_objective:
+                            best_order = list(next_order)
+                            best_objective = objective
+                        continue
+                    expanded.append(
+                        _SearchState(
+                            order=next_order,
+                            current_id=stop.id,
+                            elapsed=next_elapsed,
+                            remaining_load=next_load,
+                            co2_kg=next_co2,
+                            objective=next_objective,
+                            remaining_indices=next_indices,
+                        )
+                    )
+            beam = self._prune_beam(expanded, len(stops))
+        return best_order
+
+    def _prune_beam(
+        self, states: list[_SearchState], stop_count: int
+    ) -> list[_SearchState]:
+        if len(states) <= BEAM_WIDTH:
+            return states
+        per_start_limit = max(1, BEAM_WIDTH // stop_count)
+        selected = []
+        selected_ids = set()
+        starts_count: dict[str, int] = {}
+        for state in sorted(states, key=lambda candidate: candidate.objective):
+            first_stop = state.order[0]
+            count = starts_count.get(first_stop, 0)
+            if count < per_start_limit:
+                selected.append(state)
+                selected_ids.add(id(state))
+                starts_count[first_stop] = count + 1
+            if len(selected) == BEAM_WIDTH:
+                return selected
+        if len(selected) < BEAM_WIDTH:
+            for state in sorted(states, key=lambda candidate: candidate.objective):
+                if id(state) not in selected_ids:
+                    selected.append(state)
+                    if len(selected) == BEAM_WIDTH:
+                        break
+        return selected
 
     def _save_online_state(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)

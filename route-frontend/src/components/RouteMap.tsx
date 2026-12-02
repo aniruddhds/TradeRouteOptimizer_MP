@@ -9,8 +9,6 @@ interface Props {
   routes: { result: RouteResult; color: string }[];
 }
 
-const BASELINE_COLOR = "#94a3b8";
-
 export default function RouteMap({ depot, stops, routes }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -53,7 +51,6 @@ export default function RouteMap({ depot, stops, routes }: Props) {
         color,
         weight: 4,
         opacity: 0.85,
-        dashArray: color === BASELINE_COLOR ? "6 6" : undefined,
       }).addTo(layer);
     });
 

@@ -1,13 +1,51 @@
 from time import perf_counter
+from typing import Mapping
 
 from .online_agent import CO2_PER_KM, LOAD_WEIGHT, SERVICE_MINUTES
 from .schemas import RouteRequest, RouteResult, Stop
-from .tomtom_routing import CalculatedRoute
+from .tomtom_routing import CalculatedRoute, Leg
 
 
 def _minutes(time_text: str) -> int:
     hours, minutes = (int(part) for part in time_text.split(":"))
     return hours * 60 + minutes
+
+
+def traditional_stop_order(
+    request: RouteRequest, legs: Mapping[tuple[str, str], Leg]
+) -> list[Stop]:
+    remaining = list(request.stops)
+    ordered = []
+    current_id = "__depot__"
+    elapsed = 0.0
+    departure = _minutes(request.departure_time)
+
+    while remaining:
+        def priority(stop: Stop) -> tuple[bool, float, float, int, str]:
+            leg = legs[(current_id, stop.id)]
+            arrival = departure + elapsed + leg.duration_min
+            can_meet_window = arrival <= _minutes(stop.window_end)
+            return (
+                not can_meet_window,
+                leg.distance_km,
+                leg.duration_min,
+                _minutes(stop.window_end),
+                stop.id,
+            )
+
+        stop = min(remaining, key=priority)
+        leg = legs[(current_id, stop.id)]
+        arrival = elapsed + leg.duration_min
+        elapsed = (
+            arrival
+            + max(_minutes(stop.window_start) - departure - arrival, 0)
+            + SERVICE_MINUTES
+        )
+        ordered.append(stop)
+        remaining.remove(stop)
+        current_id = stop.id
+
+    return ordered
 
 
 def _format_minutes(value: float) -> str:
