@@ -56,6 +56,13 @@ export default function Results({ req, res, loading }: Props) {
   const base = res.baseline;
   const opt = res.optimized;
   const current = opt ?? base;
+  const totalLoadKg = req.stops.reduce((total, stop) => total + stop.load_kg, 0);
+  const topRankedOptions = res.mode === "trained"
+    ? res.route_options.slice(0, 2).filter((route) => route.geometry.length > 1)
+    : [];
+  const rankedPair = topRankedOptions.length === 2
+    ? { green: topRankedOptions[0], red: topRankedOptions[1] }
+    : null;
   const optimizedIsGreener = Boolean(opt && opt.co2_kg < base.co2_kg);
   const baselineName = res.mode === "trained" ? "traditional nearest-stop route" : "demo baseline";
   const optimizedName = res.mode === "trained"
@@ -65,11 +72,101 @@ export default function Results({ req, res, loading }: Props) {
     res.mode === "trained" ? ["Trained PPO model", "bg-green-100 text-green-800"]
     : res.mode === "demo" ? ["Demo mode: not a trained model", "bg-amber-100 text-amber-800"]
     : ["Model unavailable", "bg-slate-200 text-slate-700"];
-  const co2Gain = opt ? improvement(base.co2_kg, opt.co2_kg) : null;
-  const routes = [
-    { result: base, color: BASE_COLOR },
-    ...(opt ? [{ result: opt, color: OPT_COLOR }] : []),
-  ];
+  const co2Gain = rankedPair
+    ? improvement(rankedPair.red.co2_kg, rankedPair.green.co2_kg)
+    : opt ? improvement(base.co2_kg, opt.co2_kg) : null;
+  const rankedRoutes = topRankedOptions.map((route) => ({
+    geometry: route.geometry,
+    label: `Rank ${route.rank}`,
+    color: route.rank === 1 ? OPT_COLOR : BASE_COLOR,
+  }));
+  const routes = rankedRoutes.length > 0
+    ? rankedRoutes
+    : [
+      { geometry: base.geometry, label: baselineName, color: BASE_COLOR },
+      ...(opt ? [{ geometry: opt.geometry, label: optimizedName, color: OPT_COLOR }] : []),
+    ];
+  const comparisonRows = rankedPair
+    ? (() => {
+      const redOnTime = rankedPair.red.sequence.filter((stop) => stop.on_time).length;
+      const greenOnTime = rankedPair.green.sequence.filter((stop) => stop.on_time).length;
+      const redRate = rankedPair.red.sequence.length
+        ? redOnTime / rankedPair.red.sequence.length
+        : 0;
+      const greenRate = rankedPair.green.sequence.length
+        ? greenOnTime / rankedPair.green.sequence.length
+        : 0;
+      const rateDifference = (greenRate - redRate) * 100;
+      const capacityViolations = Number(totalLoadKg > req.vehicle.capacity_kg);
+      return [
+        {
+          label: "Total distance (km)",
+          red: rankedPair.red.total_distance_km.toFixed(2),
+          green: rankedPair.green.total_distance_km.toFixed(2),
+          improvement: difference(rankedPair.red.total_distance_km, rankedPair.green.total_distance_km, "km", 2),
+        },
+        {
+          label: "Total route time (min)",
+          red: rankedPair.red.total_time_min.toFixed(1),
+          green: rankedPair.green.total_time_min.toFixed(1),
+          improvement: difference(rankedPair.red.total_time_min, rankedPair.green.total_time_min, "min", 1),
+        },
+        {
+          label: "Estimated CO₂ (kg)",
+          red: rankedPair.red.co2_kg.toFixed(2),
+          green: rankedPair.green.co2_kg.toFixed(2),
+          improvement: difference(rankedPair.red.co2_kg, rankedPair.green.co2_kg, "kg", 2),
+        },
+        {
+          label: "On-time deliveries",
+          red: `${redOnTime}/${rankedPair.red.sequence.length} (${(redRate * 100).toFixed(0)}%)`,
+          green: `${greenOnTime}/${rankedPair.green.sequence.length} (${(greenRate * 100).toFixed(0)}%)`,
+          improvement: Math.abs(rateDifference) < 0.5
+            ? "No change"
+            : `${Math.abs(rateDifference).toFixed(0)} percentage points ${rateDifference > 0 ? "more" : "fewer"} on time`,
+        },
+        {
+          label: "Capacity violations",
+          red: String(capacityViolations),
+          green: String(capacityViolations),
+          improvement: "No change",
+        },
+      ];
+    })()
+    : METRICS.map((metric) => {
+      const baselineValue = base[metric.key] as number;
+      const optimizedValue = opt ? (opt[metric.key] as number) : null;
+      const change = optimizedValue === null ? null
+        : metric.lowerIsBetter ? improvement(baselineValue, optimizedValue)
+        : baselineValue === 0 ? null
+        : ((optimizedValue - baselineValue) / baselineValue) * 100;
+      return {
+        label: metric.label,
+        red: fmtVal(metric, baselineValue),
+        green: optimizedValue === null ? "n/a" : fmtVal(metric, optimizedValue),
+        improvement: fmtPct(change),
+      };
+    });
+  const chartRoutes = rankedPair
+    ? [
+      {
+        name: "Rank 2 (Red)",
+        total_distance_km: rankedPair.red.total_distance_km,
+        total_time_min: rankedPair.red.total_time_min,
+        co2_kg: rankedPair.red.co2_kg,
+      },
+      {
+        name: "Rank 1 (Green)",
+        total_distance_km: rankedPair.green.total_distance_km,
+        total_time_min: rankedPair.green.total_time_min,
+        co2_kg: rankedPair.green.co2_kg,
+      },
+    ]
+    : [
+      { name: "Traditional", ...base },
+      ...(opt ? [{ name: "PPO", ...opt }] : []),
+    ];
+  const displayRoute = rankedPair ? rankedPair.green : current;
 
   return (
     <div className="space-y-6">
@@ -81,23 +178,19 @@ export default function Results({ req, res, loading }: Props) {
         </span>
       </div>
 
-      <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <Card label="Stops" value={String(req.stops.length)} />
-        <Card label={`Distance (${opt ? "optimized" : "baseline"})`} value={`${current.total_distance_km.toFixed(1)} km`} />
-        <Card label="Estimated time" value={`${current.total_time_min.toFixed(0)} min`} />
-        <Card label="CO₂ reduction (estimated)" value={fmtPct(co2Gain)} hint={opt ? undefined : "No qualifying alternative"} />
+        <Card label={rankedPair ? "Distance (rank 1 route)" : `Distance (${opt ? "optimized" : "baseline"})`} value={`${displayRoute.total_distance_km.toFixed(1)} km`} />
+        <Card label={rankedPair ? "Estimated time (rank 1 route)" : "Estimated time"} value={`${displayRoute.total_time_min.toFixed(0)} min`} />
+        <Card
+          label={rankedPair ? "CO₂ reduction (rank 1 vs rank 2)" : "CO₂ reduction (estimated)"}
+          value={fmtPct(co2Gain)}
+          hint={rankedPair ? "Green rank 1 compared with red rank 2" : opt ? undefined : "No qualifying alternative"}
+        />
       </div>
 
-      {!opt && res.mode === "trained" && (
-        <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">
-          No PPO route met all three requirements: lower estimated CO₂, every delivery
-          within its time window, and vehicle capacity not exceeded. Only the traditional
-          route is shown.
-        </div>
-      )}
-
       {opt && (
-        <section className="grid gap-3 md:grid-cols-3">
+        <section className="grid gap-3 xl:grid-cols-3">
           <Card label="CO₂ vs traditional route" value={difference(base.co2_kg, opt.co2_kg, "kg", 2)} />
           <Card label="Time vs traditional route" value={difference(base.total_time_min, opt.total_time_min, "min", 1)} />
           <Card label="Distance vs traditional route" value={difference(base.total_distance_km, opt.total_distance_km, "km", 2)} />
@@ -106,49 +199,61 @@ export default function Results({ req, res, loading }: Props) {
 
       <RouteMap depot={req.depot.location} stops={req.stops} routes={routes} />
       <p className="text-xs text-slate-500">
-        <span className="font-medium text-red-700">Red:</span> {baselineName} ·{" "}
-        {opt && <><span className="font-medium text-green-700">Green:</span> {optimizedName}. </>}
+        {rankedRoutes.length > 0 ? (
+          <>
+            <span className="font-medium text-green-700">Green:</span> Rank 1 route
+            {rankedRoutes.some((route) => route.label === "Rank 2") && (
+              <> · <span className="font-medium text-red-700">Red:</span> Rank 2 route</>
+            )}.{" "}
+          </>
+        ) : (
+          <>
+            <span className="font-medium text-red-700">Red:</span> {baselineName} ·{" "}
+            {opt && <><span className="font-medium text-green-700">Green:</span> {optimizedName}. </>}
+          </>
+        )}
         Emissions use {res.emission_assumptions.kg_co2_per_km} kg CO₂/km. {res.emission_assumptions.note}
       </p>
 
       <section className="rounded-xl border border-slate-200 bg-white p-5">
-        <h2 className="mb-3 font-semibold">Baseline vs optimized</h2>
+        <h2 className="mb-3 font-semibold">{rankedPair ? "Ranked route comparison" : "Baseline vs optimized"}</h2>
+        {rankedPair && <p className="mb-3 text-xs text-slate-500">Comparing the red rank 2 route with the green rank 1 route.</p>}
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
+          <table className="w-full min-w-[34rem] table-fixed text-left text-sm">
             <thead className="border-b text-slate-500">
-              <tr><th className="py-2">Metric</th><th>Baseline</th><th>Optimized</th><th>Improvement</th></tr>
+              <tr>
+                <th className="py-2">Metric</th>
+                <th className={rankedPair ? "text-red-700" : ""}>{rankedPair ? "Red · Rank 2" : "Baseline"}</th>
+                <th className={rankedPair ? "text-green-700" : ""}>{rankedPair ? "Green · Rank 1" : "Optimized"}</th>
+                <th>{rankedPair ? "Green vs red" : "Improvement"}</th>
+              </tr>
             </thead>
             <tbody>
-              {METRICS.map((m) => {
-                const b = base[m.key] as number;
-                const o = opt ? (opt[m.key] as number) : null;
-                const imp = o === null ? null
-                  : m.lowerIsBetter ? improvement(b, o)
-                  : b === 0 ? null : ((o - b) / b) * 100;
-                return (
-                  <tr key={m.key} className="border-b last:border-0">
-                    <td className="py-2">{m.label}</td>
-                    <td>{fmtVal(m, b)}</td>
-                    <td>{o === null ? "n/a" : fmtVal(m, o)}</td>
-                    <td className={imp !== null && imp < 0 ? "text-red-700" : ""}>{fmtPct(imp)}</td>
-                  </tr>
-                );
-              })}
+              {comparisonRows.map((row) => (
+                <tr key={row.label} className="border-b last:border-0">
+                  <td className="py-2">{row.label}</td>
+                  <td className={rankedPair ? "text-red-700" : ""}>{row.red}</td>
+                  <td className={rankedPair ? "text-green-700" : ""}>{row.green}</td>
+                  <td>{row.improvement}</td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>
-        {!opt && <p className="mt-3 text-xs text-slate-500">Optimized route unavailable. Only the baseline was calculated.</p>}
+        {!opt && !rankedPair && <p className="mt-3 text-xs text-slate-500">Optimized route unavailable. Only the baseline was calculated.</p>}
       </section>
 
-      <section className="grid gap-4 md:grid-cols-3">
+      <section className="grid gap-4 xl:grid-cols-3">
         {CHARTS.map((c) => (
           <div key={c.key} className="rounded-xl border border-slate-200 bg-white p-4">
             <h3 className="mb-2 text-sm font-medium">{c.label}</h3>
             <div className="h-48">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={[
-                  { name: "Traditional", value: base[c.key] },
-                  ...(opt ? [{ name: "PPO", value: opt[c.key] }] : []),
+                  ...chartRoutes.map((route) => ({
+                    name: route.name,
+                    value: route[c.key],
+                  })),
                 ]}>
                   <CartesianGrid strokeDasharray="3 3" vertical={false} />
                   <XAxis dataKey="name" />
@@ -169,7 +274,7 @@ export default function Results({ req, res, loading }: Props) {
       <section className="rounded-xl border border-slate-200 bg-white p-5">
         <h2 className="mb-3 font-semibold">Delivery sequence ({opt ? "optimized" : "baseline"})</h2>
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
+          <table className="w-full min-w-[34rem] text-left text-sm">
             <thead className="border-b text-slate-500">
               <tr><th className="py-2">#</th><th>Stop</th><th>Arrival</th><th>Window</th><th>Status</th></tr>
             </thead>
@@ -196,9 +301,9 @@ export default function Results({ req, res, loading }: Props) {
 
 function Card({ label, value, hint }: { label: string; value: string; hint?: string }) {
   return (
-    <div className="rounded-xl border border-slate-200 bg-white p-4">
-      <p className="text-xs text-slate-500">{label}</p>
-      <p className="mt-1 text-xl font-semibold">{value}</p>
+    <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-4">
+      <p className="break-words text-xs text-slate-500">{label}</p>
+      <p className="mt-1 break-words text-xl font-semibold">{value}</p>
       {hint && <p className="mt-1 text-xs text-slate-400">{hint}</p>}
     </div>
   );

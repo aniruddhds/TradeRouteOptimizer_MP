@@ -13,8 +13,18 @@ from backend.app.tomtom_routing import (
 )
 
 
+def fake_elevations(points):
+    return {point: point[0] * 1000 for point in points}
+
+
 class TomTomRoutingTests(unittest.TestCase):
     def setUp(self) -> None:
+        elevation_patcher = patch(
+            "backend.app.tomtom_routing.fetch_elevations",
+            side_effect=fake_elevations,
+        )
+        elevation_patcher.start()
+        self.addCleanup(elevation_patcher.stop)
         self.departure = datetime.now().astimezone().strftime("%H:%M")
         self.request = RouteRequest.model_validate(
             {
@@ -62,7 +72,15 @@ class TomTomRoutingTests(unittest.TestCase):
                                     "summary": {
                                         "lengthInMeters": 1500,
                                         "travelTimeInSeconds": 120,
-                                    }
+                                    },
+                                    "legs": [
+                                        {
+                                            "points": [
+                                                {"latitude": 12.9, "longitude": 77.6},
+                                                {"latitude": 12.91, "longitude": 77.61},
+                                            ]
+                                        }
+                                    ],
                                 }
                             ]
                         },
@@ -80,7 +98,13 @@ class TomTomRoutingTests(unittest.TestCase):
         self.assertLessEqual(len(body["batchItems"]), BATCH_SIZE)
         self.assertEqual(timeout, 60)
         self.assertIn("traffic=true", body["batchItems"][0]["query"])
-        self.assertEqual(matrix[("__depot__", "A")], Leg(1.5, 2.0))
+        self.assertIn("routeRepresentation=polyline", body["batchItems"][0]["query"])
+        self.assertEqual(
+            (matrix[("__depot__", "A")].distance_km,
+             matrix[("__depot__", "A")].duration_min),
+            (1.5, 2.0),
+        )
+        self.assertGreater(matrix[("__depot__", "A")].ascent_m, 0)
         self.assertEqual(matrix[("A", "A")], Leg(0.0, 0.0))
 
     def test_route_request_uses_live_traffic_and_route_polyline(self) -> None:
@@ -134,7 +158,12 @@ class TomTomRoutingTests(unittest.TestCase):
         self.assertIn("/routing/1/calculateRoute/", requested["path"])
         self.assertIn("traffic=true", requested["path"])
         self.assertIn("routeRepresentation=polyline", requested["path"])
-        self.assertEqual(route.legs, [Leg(1.5, 2), Leg(2, 3), Leg(2.5, 4)])
+        self.assertEqual(
+            [(leg.distance_km, leg.duration_min) for leg in route.legs],
+            [(1.5, 2), (2, 3), (2.5, 4)],
+        )
+        self.assertGreater(route.legs[0].ascent_m, 0)
+        self.assertGreater(route.legs[2].descent_m, 0)
         self.assertEqual(len(route.geometry), 4)
 
     def test_matrix_limits_each_synchronous_batch_to_100_routes(self) -> None:
@@ -161,7 +190,15 @@ class TomTomRoutingTests(unittest.TestCase):
                                     "summary": {
                                         "lengthInMeters": 1000,
                                         "travelTimeInSeconds": 60,
-                                    }
+                                    },
+                                    "legs": [
+                                        {
+                                            "points": [
+                                                {"latitude": 12.9, "longitude": 77.6},
+                                                {"latitude": 12.91, "longitude": 77.61},
+                                            ]
+                                        }
+                                    ],
                                 }
                             ]
                         },

@@ -94,11 +94,29 @@ class EmissionAssumptions(ContractModel):
     note: str
 
 
+class RouteOption(ContractModel):
+    rank: int
+    sequence: list[StopArrival]
+    geometry: list[tuple[float, float]] = Field(default_factory=list)
+    total_distance_km: float
+    total_time_min: float
+    co2_kg: float
+    objective_score: float
+    feasible: bool
+    improves_co2: bool
+    is_best_balanced: bool
+    is_lowest_co2: bool
+    failure_reasons: list[str] = Field(default_factory=list)
+
+
 class CompareResponse(ContractModel):
     mode: Literal["demo", "trained", "unavailable"]
     model_status: str
     baseline: RouteResult
     optimized: RouteResult | None
+    route_options: list[RouteOption] = Field(default_factory=list)
+    route_options_complete: bool = False
+    optimization_failure_reasons: list[str] = Field(default_factory=list)
     lambda_weight: float
     agent_training_updates: int
     emission_assumptions: EmissionAssumptions

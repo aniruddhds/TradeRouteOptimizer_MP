@@ -8,6 +8,7 @@ from urllib.parse import urlencode
 from urllib.request import Request as UrlRequest
 from urllib.request import urlopen
 
+from .elevation import elevation_changes, fetch_elevations, sample_polyline
 from .schemas import LatLng, RouteRequest, Stop
 
 BASE_URL = "https://api.tomtom.com"
@@ -19,6 +20,9 @@ BATCH_TIMEOUT_SECONDS = 60
 class Leg:
     distance_km: float
     duration_min: float
+    ascent_m: float = 0.0
+    descent_m: float = 0.0
+    geometry: list[tuple[float, float]] | None = None
 
 
 @dataclass(frozen=True)
@@ -57,10 +61,13 @@ class TomTomRoutingClient:
             for destination in stops
             if origin.id != destination.id
         ]
-        result = {
+        result: dict[tuple[str, str], Leg] = {
             (stop.id, stop.id): Leg(0.0, 0.0)
             for stop in stops
         }
+        route_profiles: dict[
+            tuple[str, str], tuple[Leg, list[tuple[float, float]]]
+        ] = {}
 
         for start in range(0, len(pairs), BATCH_SIZE):
             batch = pairs[start : start + BATCH_SIZE]
@@ -71,7 +78,7 @@ class TomTomRoutingClient:
                             origin.location,
                             destination.location,
                             departure,
-                            "summaryOnly",
+                            "polyline",
                         )
                     }
                     for origin, destination in batch
@@ -100,10 +107,16 @@ class TomTomRoutingClient:
                     )
                 route = _first_route(item.get("response", {}))
                 summary = route.get("summary", {})
-                result[(origin.id, destination.id)] = Leg(
-                    distance_km=float(summary["lengthInMeters"]) / 1000,
-                    duration_min=float(summary["travelTimeInSeconds"]) / 60,
+                geometry = _route_points(route)
+                route_profiles[(origin.id, destination.id)] = (
+                    Leg(
+                        distance_km=float(summary["lengthInMeters"]) / 1000,
+                        duration_min=float(summary["travelTimeInSeconds"]) / 60,
+                        geometry=geometry,
+                    ),
+                    geometry,
                 )
+        self._attach_elevation(result, route_profiles)
         return result
 
     def compute_route(
@@ -129,13 +142,18 @@ class TomTomRoutingClient:
 
         legs = []
         geometry: list[tuple[float, float]] = []
-        for route_leg in route_legs:
+        route_profiles = {}
+        for index, route_leg in enumerate(route_legs):
             summary = route_leg.get("summary", {})
-            legs.append(
+            leg_key = (str(index), str(index + 1))
+            leg_geometry = _route_points({"legs": [route_leg]})
+            route_profiles[leg_key] = (
                 Leg(
                     distance_km=float(summary["lengthInMeters"]) / 1000,
                     duration_min=float(summary["travelTimeInSeconds"]) / 60,
-                )
+                    geometry=leg_geometry,
+                ),
+                leg_geometry,
             )
             for point in route_leg.get("points", []):
                 coordinate = (
@@ -146,7 +164,44 @@ class TomTomRoutingClient:
                     geometry.append(coordinate)
         if not geometry:
             raise TomTomError("TomTom Routing returned no route geometry.")
+        profiled_legs: dict[tuple[str, str], Leg] = {}
+        self._attach_elevation(profiled_legs, route_profiles)
+        legs.extend(
+            profiled_legs[(str(index), str(index + 1))]
+            for index in range(len(route_legs))
+        )
         return CalculatedRoute(legs, geometry)
+
+    def _attach_elevation(
+        self,
+        result: dict[tuple[str, str], Leg],
+        route_profiles: dict[
+            tuple[str, str], tuple[Leg, list[tuple[float, float]]]
+        ],
+    ) -> None:
+        sampled_profiles = {
+            key: sample_polyline(points)
+            for key, (_, points) in route_profiles.items()
+        }
+        elevation_points = list(
+            dict.fromkeys(
+                point
+                for points in sampled_profiles.values()
+                for point in points
+            )
+        )
+        elevations = fetch_elevations(elevation_points)
+        for key, (leg, _) in route_profiles.items():
+            ascent, descent = elevation_changes(
+                sampled_profiles[key], elevations
+            )
+            result[key] = Leg(
+                distance_km=leg.distance_km,
+                duration_min=leg.duration_min,
+                ascent_m=ascent,
+                descent_m=descent,
+                geometry=leg.geometry,
+            )
 
     def _post_json(
         self, endpoint: str, body: dict[str, Any], timeout: int
@@ -254,3 +309,21 @@ def _first_route(response: dict[str, Any]) -> dict[str, Any]:
             f"{': ' + detail if detail else '.'}"
         )
     return routes[0]
+
+
+def _route_points(route: dict[str, Any]) -> list[tuple[float, float]]:
+    route_legs = route.get("legs")
+    if not isinstance(route_legs, list) or not route_legs:
+        raise TomTomError("TomTom Routing returned no road geometry for a leg.")
+    points = []
+    for route_leg in route_legs:
+        leg_points = route_leg.get("points", [])
+        if not isinstance(leg_points, list):
+            raise TomTomError("TomTom Routing returned invalid road geometry.")
+        for point in leg_points:
+            points.append((float(point["latitude"]), float(point["longitude"])))
+    if len(points) == 1:
+        return [points[0], points[0]]
+    if not points:
+        raise TomTomError("TomTom Routing returned incomplete road geometry.")
+    return points

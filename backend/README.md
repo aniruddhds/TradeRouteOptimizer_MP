@@ -8,6 +8,11 @@ updates its policy using
 `reward = -(CO2 + lambda_weight * time + deadline/capacity penalties)`, then
 searches for a lower-emission feasible route. Search is exact through 10 stops;
 for 11–25 stops it uses a 512-state diverse beam search along with PPO samples.
+The comparison response also enumerates and ranks every stop order for requests
+with up to 6 stops (720 orders), using estimated CO2 plus λ-weighted route time.
+It marks the best balanced and lowest-CO2 feasible orders; for larger requests,
+the response indicates that the full order listing is unavailable while the PPO
+optimizer continues using its configured search.
 The default time weight is `2.0`; users can tune it in the planner. Updated
 actor/critic and optimizer state is persisted under `backend/.agent_state/` and
 does not overwrite the supplied checkpoint.
@@ -76,9 +81,24 @@ delivery-window results, and road geometry for both. Synchronous batches allow
 up to 100 route calculations; a route with many stops may need multiple batches
 and consume the corresponding API quota.
 
+For requests with up to 6 stops, every ranked stop order includes its stitched
+pairwise road geometry. The map draws rank 1 in green and rank 2 in red. When
+full order enumeration is unavailable, the map continues to show the traditional
+route in red and any qualifying PPO route in green.
+
 Emissions use the same training metric as the supplied model: `2.68 kg
-CO2/km`, scaled by normalized remaining payload (`1 + 0.5 * load_fraction`).
-This is an estimate, not a vehicle-specific measured factor. The reward also
+CO2/km`, scaled by normalized remaining payload (`1 + 0.5 * load_fraction`),
+then adjusted for sampled ascent and descent on each road leg. TomTom route
+polylines are sampled every 500 m and looked up through Open-Meteo's Elevation
+API (Copernicus GLO-90, 90 m resolution); coordinates are sent to both routing
+and elevation providers. The approximate grade-energy model assumes a 2,500 kg
+van, 4,500 kg small truck, or 3,000 kg EV van; diesel drivetrain efficiency
+and grid intensity are estimates, and descent recovery is capped at 20% of
+flat-road emissions. Open-Meteo elevation calls must succeed for a comparison;
+the API reports a 502 error instead of silently treating missing elevations as
+flat roads. Elevation data attribution: Open-Meteo and Copernicus DEM.
+
+This is not a vehicle-specific measured emission factor. The reward also
 subtracts 100 per missed delivery window and 100 when total delivered load
 exceeds vehicle capacity.
 

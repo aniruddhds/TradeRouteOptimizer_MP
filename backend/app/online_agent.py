@@ -11,13 +11,13 @@ import torch
 from torch import Tensor, nn
 from torch.distributions import Categorical
 
+from .emissions import CO2_PER_KM, LOAD_WEIGHT, estimate_leg_co2
 from .schemas import RouteRequest
+from .tomtom_routing import Leg
 
 NODE_LIMIT = 25
 DEADLINE_PENALTY = 100.0
 CAPACITY_PENALTY = 100.0
-CO2_PER_KM = 2.68
-LOAD_WEIGHT = 0.5
 ONLINE_EPISODES = 128
 PPO_EPOCHS = 4
 CLIP_EPSILON = 0.2
@@ -104,7 +104,7 @@ class OnlinePPOAgent:
     def optimize(
         self,
         route_request: RouteRequest,
-        legs: Mapping[tuple[str, str], tuple[float, float]],
+        legs: Mapping[tuple[str, str], Leg],
         lambda_weight: float,
         baseline_stop_ids: list[str],
     ) -> list[str] | None:
@@ -135,17 +135,22 @@ class OnlinePPOAgent:
     def _features(
         self,
         request: RouteRequest,
-        legs: Mapping[tuple[str, str], tuple[float, float]],
+        legs: Mapping[tuple[str, str], Leg],
         current_id: str,
         elapsed: float,
         visited: np.ndarray,
     ) -> np.ndarray:
-        max_distance = max((distance for distance, _ in legs.values()), default=1.0) or 1.0
-        max_time = max((duration for _, duration in legs.values()), default=1.0) or 1.0
+        max_distance = max(
+            (leg.distance_km for leg in legs.values()), default=1.0
+        ) or 1.0
+        max_time = max(
+            (leg.duration_min for leg in legs.values()), default=1.0
+        ) or 1.0
         departure = _minutes(request.departure_time)
         rows = []
         for index, stop in enumerate(request.stops):
-            distance, duration = legs[(current_id, stop.id)]
+            leg = legs[(current_id, stop.id)]
+            distance, duration = leg.distance_km, leg.duration_min
             deadline_slack = np.clip(
                 (_minutes(stop.window_end) - departure - elapsed) / 1440.0, -1.0, 1.0
             )
@@ -164,7 +169,7 @@ class OnlinePPOAgent:
     def _rollout(
         self,
         request: RouteRequest,
-        legs: Mapping[tuple[str, str], tuple[float, float]],
+        legs: Mapping[tuple[str, str], Leg],
         lambda_weight: float,
     ) -> tuple[list[dict[str, Tensor]], list[str], float]:
         visited = np.zeros(len(request.stops), dtype=bool)
@@ -197,14 +202,13 @@ class OnlinePPOAgent:
 
             index = int(action.item())
             stop = request.stops[index]
-            distance, duration = legs[(current_id, stop.id)]
+            leg = legs[(current_id, stop.id)]
+            duration = leg.duration_min
             arrival = elapsed + duration
             start_wait = max(_minutes(stop.window_start) - _minutes(request.departure_time) - arrival, 0)
             elapsed = arrival + start_wait + SERVICE_MINUTES
             on_time = arrival + _minutes(request.departure_time) <= _minutes(stop.window_end)
-            edge_co2 = CO2_PER_KM * distance * (
-                1 + LOAD_WEIGHT * remaining_load / request.vehicle.capacity_kg
-            )
+            edge_co2 = estimate_leg_co2(leg, request.vehicle, remaining_load)
             reward = -(edge_co2 + lambda_weight * (duration + start_wait + SERVICE_MINUTES))
             if not on_time:
                 reward -= DEADLINE_PENALTY
@@ -225,11 +229,15 @@ class OnlinePPOAgent:
             )
             total_reward += reward
 
-        distance, duration = legs[(current_id, "__depot__")]
+        return_leg = legs[(current_id, "__depot__")]
+        duration = return_leg.duration_min
         load_violation = remaining_load < -1e-6 or sum(
             stop.load_kg for stop in request.stops
         ) > request.vehicle.capacity_kg
-        reward = -(CO2_PER_KM * distance + lambda_weight * duration)
+        reward = -(
+            estimate_leg_co2(return_leg, request.vehicle, 0.0)
+            + lambda_weight * duration
+        )
         if load_violation:
             reward -= CAPACITY_PENALTY
         total_reward += reward
@@ -239,7 +247,7 @@ class OnlinePPOAgent:
     def _train(
         self,
         request: RouteRequest,
-        legs: Mapping[tuple[str, str], tuple[float, float]],
+        legs: Mapping[tuple[str, str], Leg],
         lambda_weight: float,
     ) -> list[tuple[list[str], float]]:
         rollouts = [
@@ -312,7 +320,7 @@ class OnlinePPOAgent:
     def _route_co2(
         self,
         request: RouteRequest,
-        legs: Mapping[tuple[str, str], tuple[float, float]],
+        legs: Mapping[tuple[str, str], Leg],
         stop_ids: list[str],
     ) -> float:
         stops_by_id = {stop.id: stop for stop in request.stops}
@@ -321,19 +329,21 @@ class OnlinePPOAgent:
         total_co2 = 0.0
         for stop_id in stop_ids:
             stop = stops_by_id[stop_id]
-            distance, _ = legs[(current_id, stop_id)]
-            total_co2 += CO2_PER_KM * distance * (
-                1 + LOAD_WEIGHT * remaining_load / request.vehicle.capacity_kg
+            leg = legs[(current_id, stop_id)]
+            total_co2 += estimate_leg_co2(
+                leg, request.vehicle, remaining_load
             )
             remaining_load -= stop.load_kg
             current_id = stop_id
-        return_leg_distance, _ = legs[(current_id, "__depot__")]
-        return total_co2 + CO2_PER_KM * return_leg_distance
+        return_leg = legs[(current_id, "__depot__")]
+        return total_co2 + estimate_leg_co2(
+            return_leg, request.vehicle, 0.0
+        )
 
     def _route_cost_and_co2(
         self,
         request: RouteRequest,
-        legs: Mapping[tuple[str, str], tuple[float, float]],
+        legs: Mapping[tuple[str, str], Leg],
         stop_ids: list[str],
         lambda_weight: float,
     ) -> tuple[float, float] | None:
@@ -354,16 +364,15 @@ class OnlinePPOAgent:
         remaining_load = sum(stop.load_kg for stop in request.stops)
         for stop_id in stop_ids:
             stop = stops_by_id[stop_id]
-            distance, duration = legs[(current_id, stop_id)]
+            leg = legs[(current_id, stop_id)]
+            duration = leg.duration_min
             arrival = elapsed + duration
             if departure + arrival > _minutes(stop.window_end):
                 return None
             waiting = max(
                 _minutes(stop.window_start) - departure - arrival, 0
             )
-            edge_co2 = CO2_PER_KM * distance * (
-                1 + LOAD_WEIGHT * remaining_load / request.vehicle.capacity_kg
-            )
+            edge_co2 = estimate_leg_co2(leg, request.vehicle, remaining_load)
             total_co2 += edge_co2
             objective += edge_co2 + lambda_weight * (
                 duration + waiting + SERVICE_MINUTES
@@ -371,15 +380,18 @@ class OnlinePPOAgent:
             elapsed = arrival + waiting + SERVICE_MINUTES
             remaining_load -= stop.load_kg
             current_id = stop_id
-        return_distance, return_duration = legs[(current_id, "__depot__")]
-        total_co2 += CO2_PER_KM * return_distance
-        objective += CO2_PER_KM * return_distance + lambda_weight * return_duration
+        return_leg = legs[(current_id, "__depot__")]
+        total_co2 += estimate_leg_co2(return_leg, request.vehicle, 0.0)
+        objective += (
+            estimate_leg_co2(return_leg, request.vehicle, 0.0)
+            + lambda_weight * return_leg.duration_min
+        )
         return total_co2, objective
 
     def _search_exact(
         self,
         request: RouteRequest,
-        legs: Mapping[tuple[str, str], tuple[float, float]],
+        legs: Mapping[tuple[str, str], Leg],
         lambda_weight: float,
         baseline_co2: float,
         sampled_orders: list[list[str]] | None = None,
@@ -434,11 +446,15 @@ class OnlinePPOAgent:
             if objective_so_far + objective_lower_bound >= best_objective:
                 return
             if not remaining_indices:
-                distance, duration = legs[(current_id, "__depot__")]
-                total_co2 = co2_so_far + CO2_PER_KM * distance
+                return_leg = legs[(current_id, "__depot__")]
+                duration = return_leg.duration_min
+                return_co2 = estimate_leg_co2(
+                    return_leg, request.vehicle, 0.0
+                )
+                total_co2 = co2_so_far + return_co2
                 objective = (
                     objective_so_far
-                    + CO2_PER_KM * distance
+                    + return_co2
                     + lambda_weight * duration
                 )
                 if total_co2 < co2_limit and objective < best_objective:
@@ -449,22 +465,23 @@ class OnlinePPOAgent:
             choices = sorted(
                 remaining_indices,
                 key=lambda index: (
-                    legs[(current_id, stops[index].id)][0],
-                    legs[(current_id, stops[index].id)][1],
+                    legs[(current_id, stops[index].id)].distance_km,
+                    legs[(current_id, stops[index].id)].duration_min,
                     _minutes(stops[index].window_end),
                 ),
             )
             for index in choices:
                 stop = stops[index]
-                distance, duration = legs[(current_id, stop.id)]
+                leg = legs[(current_id, stop.id)]
+                duration = leg.duration_min
                 arrival = elapsed + duration
                 if departure + arrival > _minutes(stop.window_end):
                     continue
                 waiting = max(
                     _minutes(stop.window_start) - departure - arrival, 0
                 )
-                edge_co2 = CO2_PER_KM * distance * (
-                    1 + LOAD_WEIGHT * remaining_load / request.vehicle.capacity_kg
+                edge_co2 = estimate_leg_co2(
+                    leg, request.vehicle, remaining_load
                 )
                 if co2_so_far + edge_co2 >= co2_limit:
                     continue
@@ -499,25 +516,29 @@ class OnlinePPOAgent:
     def _co2_lower_bound(
         self,
         request: RouteRequest,
-        legs: Mapping[tuple[str, str], tuple[float, float]],
+        legs: Mapping[tuple[str, str], Leg],
         current_id: str,
         remaining_indices: tuple[int, ...],
         remaining_load: float,
     ) -> float:
         if not remaining_indices:
-            return CO2_PER_KM * legs[(current_id, "__depot__")][0]
+            return 0.8 * CO2_PER_KM * legs[
+                (current_id, "__depot__")
+            ].distance_km
 
         remaining_stops = [request.stops[index] for index in remaining_indices]
         first_leg_distance = min(
-            legs[(current_id, stop.id)][0] for stop in remaining_stops
+            legs[(current_id, stop.id)].distance_km
+            for stop in remaining_stops
         )
         return_leg_distance = min(
-            legs[(stop.id, "__depot__")][0] for stop in remaining_stops
+            legs[(stop.id, "__depot__")].distance_km
+            for stop in remaining_stops
         )
         transition_distance = 0.0
         if len(remaining_stops) > 1:
             transition_distance = min(
-                legs[(origin.id, destination.id)][0]
+                legs[(origin.id, destination.id)].distance_km
                 for origin in remaining_stops
                 for destination in remaining_stops
                 if origin.id != destination.id
@@ -542,37 +563,39 @@ class OnlinePPOAgent:
                 * minimum_remaining_load
                 / request.vehicle.capacity_kg
             )
-        return CO2_PER_KM * lower_bound
+        return 0.8 * CO2_PER_KM * lower_bound
 
     def _time_lower_bound(
         self,
         request: RouteRequest,
-        legs: Mapping[tuple[str, str], tuple[float, float]],
+        legs: Mapping[tuple[str, str], Leg],
         current_id: str,
         remaining_indices: tuple[int, ...],
     ) -> float:
         if not remaining_indices:
-            return legs[(current_id, "__depot__")][1]
+            return legs[(current_id, "__depot__")].duration_min
         remaining_stops = [request.stops[index] for index in remaining_indices]
         minimum_travel_time = min(
-            legs[(current_id, stop.id)][1] for stop in remaining_stops
+            legs[(current_id, stop.id)].duration_min
+            for stop in remaining_stops
         )
         if len(remaining_stops) > 1:
             minimum_travel_time += (len(remaining_stops) - 1) * min(
-                legs[(origin.id, destination.id)][1]
+                legs[(origin.id, destination.id)].duration_min
                 for origin in remaining_stops
                 for destination in remaining_stops
                 if origin.id != destination.id
             )
         minimum_travel_time += min(
-            legs[(stop.id, "__depot__")][1] for stop in remaining_stops
+            legs[(stop.id, "__depot__")].duration_min
+            for stop in remaining_stops
         )
         return minimum_travel_time + len(remaining_stops) * SERVICE_MINUTES
 
     def _search_beam(
         self,
         request: RouteRequest,
-        legs: Mapping[tuple[str, str], tuple[float, float]],
+        legs: Mapping[tuple[str, str], Leg],
         lambda_weight: float,
         baseline_co2: float,
         sampled_orders: list[list[str]],
@@ -607,18 +630,16 @@ class OnlinePPOAgent:
             for state in beam:
                 for index in state.remaining_indices:
                     stop = stops[index]
-                    distance, duration = legs[(state.current_id, stop.id)]
+                    leg = legs[(state.current_id, stop.id)]
+                    duration = leg.duration_min
                     arrival = state.elapsed + duration
                     if departure + arrival > _minutes(stop.window_end):
                         continue
                     waiting = max(
                         _minutes(stop.window_start) - departure - arrival, 0
                     )
-                    edge_co2 = CO2_PER_KM * distance * (
-                        1
-                        + LOAD_WEIGHT
-                        * state.remaining_load
-                        / request.vehicle.capacity_kg
+                    edge_co2 = estimate_leg_co2(
+                        leg, request.vehicle, state.remaining_load
                     )
                     next_co2 = state.co2_kg + edge_co2
                     if next_co2 >= co2_limit:
@@ -637,14 +658,16 @@ class OnlinePPOAgent:
                     next_elapsed = arrival + waiting + SERVICE_MINUTES
                     next_load = state.remaining_load - stop.load_kg
                     if not next_indices:
-                        return_distance, return_duration = legs[
-                            (stop.id, "__depot__")
-                        ]
-                        total_co2 = next_co2 + CO2_PER_KM * return_distance
+                        return_leg = legs[(stop.id, "__depot__")]
+                        total_co2 = next_co2 + estimate_leg_co2(
+                            return_leg, request.vehicle, 0.0
+                        )
                         objective = (
                             next_objective
-                            + CO2_PER_KM * return_distance
-                            + lambda_weight * return_duration
+                            + estimate_leg_co2(
+                                return_leg, request.vehicle, 0.0
+                            )
+                            + lambda_weight * return_leg.duration_min
                         )
                         if total_co2 < co2_limit and objective < best_objective:
                             best_order = list(next_order)

@@ -9,7 +9,7 @@ const VEHICLES: { value: VehicleType; label: string; capacity: number }[] = [
 ];
 const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
 const inRange = (v: number, lo: number, hi: number) => Number.isFinite(v) && v >= lo && v <= hi;
-const inp = "w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-green-600";
+const inp = "w-full min-w-0 rounded-md border border-slate-300 bg-white px-2 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-green-600";
 const localTime = () => {
   const now = new Date();
   return `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
@@ -84,10 +84,10 @@ export default function RoutePlanner({ onRun, loading }: Props) {
 
   return (
     <form onSubmit={submit} className="space-y-6">
-      <section className="rounded-xl border border-slate-200 bg-white p-5">
+      <section className="min-w-0 rounded-xl border border-slate-200 bg-white p-5">
         <h2 className="mb-1 font-semibold">Depot and vehicle</h2>
         <p className="mb-4 text-xs text-slate-500">Enter the depot and delivery stops for this route. Live TomTom traffic is used by the backend.</p>
-        <div className="grid gap-3 md:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
           <label className="text-sm">Depot name
             <input className={inp} value={depot.name} onChange={(e) => setDepot({ ...depot, name: e.target.value })} />
           </label>
@@ -113,7 +113,7 @@ export default function RoutePlanner({ onRun, loading }: Props) {
           <label className="text-sm">Departure time
             <input className={inp} type="time" value={departure} onChange={(e) => setDeparture(e.target.value)} />
           </label>
-          <label className="text-sm md:col-span-3">Time weight (λ): {lambdaWeight.toFixed(1)}
+          <label className="text-sm sm:col-span-2 xl:col-span-3">Time weight (λ): {lambdaWeight.toFixed(1)}
             <input className={inp} type="range" min={0} max={10} step={0.1} value={lambdaWeight}
               onChange={(e) => setLambdaWeight(Number(e.target.value))} />
             <span className="text-xs text-slate-500">Higher values prioritize travel time; 2.0 matches the trained checkpoint.</span>
@@ -121,10 +121,10 @@ export default function RoutePlanner({ onRun, loading }: Props) {
         </div>
       </section>
 
-      <section className="rounded-xl border border-slate-200 bg-white p-5">
-        <div className="mb-4 flex items-center justify-between">
+      <section className="min-w-0 rounded-xl border border-slate-200 bg-white p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <h2 className="font-semibold">Selected delivery stops ({stops.length})</h2>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <button type="button" onClick={addStop} className="rounded-md border border-slate-300 px-3 py-1.5 text-sm hover:bg-slate-50">Add stop</button>
             <button type="button" onClick={() => setStops([])} className="rounded-md border border-slate-300 px-3 py-1.5 text-sm hover:bg-slate-50">Clear</button>
           </div>
@@ -132,8 +132,8 @@ export default function RoutePlanner({ onRun, loading }: Props) {
         {stops.length === 0 && <p className="text-sm text-slate-500">No stops yet. Add and enter the locations you want routed.</p>}
         <div className="space-y-3">
           {stops.map((st, i) => (
-            <div key={st.id} className="grid grid-cols-2 gap-2 rounded-lg border border-slate-100 p-3 md:grid-cols-7">
-              <label className="col-span-2 text-xs text-slate-600 md:col-span-2">Name
+            <div key={st.id} className="grid grid-cols-1 gap-2 rounded-lg border border-slate-100 p-3 sm:grid-cols-2 2xl:grid-cols-7">
+              <label className="text-xs text-slate-600 sm:col-span-2 2xl:col-span-2">Name
                 <input className={inp} value={st.name} onChange={(e) => updateStop(i, { name: e.target.value })} />
               </label>
               <label className="text-xs text-slate-600">Lat
@@ -145,8 +145,8 @@ export default function RoutePlanner({ onRun, loading }: Props) {
               <label className="text-xs text-slate-600">Load (kg)
                 <input className={inp} type="number" min={0} value={st.load_kg} onChange={(e) => updateStop(i, { load_kg: Number(e.target.value) })} />
               </label>
-              <label className="text-xs text-slate-600">Window
-                <div className="flex gap-1">
+              <label className="min-w-0 text-xs text-slate-600">Window
+                <div className="flex min-w-0 gap-1">
                   <input className={inp} type="time" value={st.window_start} onChange={(e) => updateStop(i, { window_start: e.target.value })} />
                   <input className={inp} type="time" value={st.window_end} onChange={(e) => updateStop(i, { window_end: e.target.value })} />
                 </div>
@@ -168,7 +168,7 @@ export default function RoutePlanner({ onRun, loading }: Props) {
       )}
 
       <button type="submit" disabled={loading}
-        className="rounded-md bg-green-700 px-5 py-2.5 text-sm font-medium text-white hover:bg-green-800 disabled:opacity-50">
+        className="w-full rounded-md bg-green-700 px-5 py-2.5 text-sm font-medium text-white hover:bg-green-800 disabled:opacity-50 sm:w-auto">
         {loading ? "Optimizing…" : "Optimize route"}
       </button>
     </form>

@@ -6,7 +6,7 @@ import type { LatLng, RouteResult, Stop } from "../types/route";
 interface Props {
   depot: LatLng;
   stops: Stop[];
-  routes: { result: RouteResult; color: string }[];
+  routes: { geometry: RouteResult["geometry"]; label: string; color: string }[];
 }
 
 export default function RouteMap({ depot, stops, routes }: Props) {
@@ -46,12 +46,12 @@ export default function RouteMap({ depot, stops, routes }: Props) {
       bounds.extend([st.location.lat, st.location.lng]);
     });
 
-    routes.forEach(({ result, color }) => {
-      L.polyline(result.geometry, {
+    routes.forEach(({ geometry, label, color }) => {
+      L.polyline(geometry, {
         color,
         weight: 4,
         opacity: 0.85,
-      }).addTo(layer);
+      }).bindTooltip(label).addTo(layer);
     });
 
     if (bounds.isValid()) map.fitBounds(bounds, { padding: [30, 30] });

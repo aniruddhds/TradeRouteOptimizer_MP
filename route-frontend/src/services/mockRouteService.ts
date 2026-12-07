@@ -100,6 +100,9 @@ export const mockRouteService: RouteService = {
       model_status: "Demo mode: no trained PPO checkpoint connected",
       baseline: evaluate("Baseline (input order)", req.stops, req),
       optimized: evaluate("Heuristic placeholder (nearest neighbour)", nearestNeighbour(req.depot, req.stops), req),
+      route_options: [],
+      route_options_complete: false,
+      optimization_failure_reasons: [],
       lambda_weight: req.lambda_weight,
       agent_training_updates: 0,
       emission_assumptions: {

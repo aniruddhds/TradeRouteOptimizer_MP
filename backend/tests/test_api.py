@@ -1,7 +1,9 @@
 import unittest
+from itertools import permutations
 
 from fastapi.testclient import TestClient
 
+from backend.app.elevation import ElevationError
 from backend.app.main import app
 from backend.app.tomtom_routing import CalculatedRoute, Leg
 
@@ -41,6 +43,13 @@ class FakeAgent:
         return [stop.id for stop in reversed(route_request.stops)]
 
 
+class NoRouteAgent(FakeAgent):
+    def optimize(self, route_request, legs, lambda_weight, baseline_stop_ids):
+        self.lambda_weight = lambda_weight
+        self.baseline_stop_ids = baseline_stop_ids
+        return None
+
+
 class FakeTomTomRouting:
     configured = True
 
@@ -49,8 +58,22 @@ class FakeTomTomRouting:
 
     def compute_matrix(self, route_request):
         ids = ["__depot__", *(stop.id for stop in route_request.stops)]
+        locations = {
+            "__depot__": (
+                route_request.depot.location.lat,
+                route_request.depot.location.lng,
+            ),
+            **{
+                stop.id: (stop.location.lat, stop.location.lng)
+                for stop in route_request.stops
+            },
+        }
         return {
-            (origin, destination): Leg(1.0, 5.0)
+            (origin, destination): Leg(
+                1.0,
+                5.0,
+                geometry=[locations[origin], locations[destination]],
+            )
             for origin in ids
             for destination in ids
         }
@@ -71,6 +94,11 @@ class FakeTomTomRouting:
             ],
             geometry=[(12.9, 77.6), (13.0, 77.7)],
         )
+
+
+class ElevationFailureRouting(FakeTomTomRouting):
+    def compute_matrix(self, route_request):
+        raise ElevationError("Open-Meteo is unavailable.")
 
 
 class RouteApiTests(unittest.TestCase):
@@ -105,6 +133,15 @@ class RouteApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertIn("TOMTOM_API_KEY", response.json()["detail"])
 
+    def test_compare_reports_elevation_provider_failure(self) -> None:
+        app.state.optimizer = FakeAgent()
+        app.state.routing_client = ElevationFailureRouting()
+
+        response = self.client.post("/api/routes/compare", json=REQUEST)
+
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("Open-Meteo", response.json()["detail"])
+
     def test_compare_uses_selected_stops_and_reward_weight(self) -> None:
         agent = FakeAgent()
         app.state.optimizer = agent
@@ -127,7 +164,97 @@ class RouteApiTests(unittest.TestCase):
         self.assertEqual(body["lambda_weight"], 2.0)
         self.assertEqual(body["agent_training_updates"], 3)
         self.assertEqual(body["emission_assumptions"]["kg_co2_per_km"], 2.68)
+        self.assertEqual(body["optimization_failure_reasons"], [])
+        self.assertTrue(body["route_options_complete"])
+        self.assertEqual(len(body["route_options"]), 2)
+        self.assertGreater(len(body["route_options"][0]["geometry"]), 2)
+        self.assertNotEqual(
+            body["route_options"][0]["geometry"],
+            body["route_options"][1]["geometry"],
+        )
+        self.assertEqual(
+            {tuple(stop["stop_id"] for stop in option["sequence"])
+             for option in body["route_options"]},
+            {("S1", "S2"), ("S2", "S1")},
+        )
+        self.assertEqual(
+            sum(option["is_best_balanced"] for option in body["route_options"]),
+            1,
+        )
         self.assertEqual(agent.lambda_weight, 2.0)
+
+    def test_compare_enumerates_all_orders_for_five_stops(self) -> None:
+        app.state.optimizer = FakeAgent()
+        app.state.routing_client = FakeTomTomRouting()
+        stops = list(REQUEST["stops"])
+        for index in range(3, 6):
+            stops.append(
+                {
+                    "id": f"S{index}",
+                    "name": f"Stop {index}",
+                    "location": {
+                        "lat": 12.9352 + index * 0.01,
+                        "lng": 77.6245 + index * 0.01,
+                    },
+                    "load_kg": 50,
+                    "window_start": "09:00",
+                    "window_end": "23:59",
+                }
+            )
+
+        response = self.client.post(
+            "/api/routes/compare",
+            json={**REQUEST, "stops": stops},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        options = body["route_options"]
+        self.assertTrue(body["route_options_complete"])
+        self.assertEqual(len(options), 120)
+        self.assertEqual(
+            {tuple(stop["stop_id"] for stop in option["sequence"])
+             for option in options},
+            {tuple(stop["id"] for stop in order)
+             for order in permutations(stops)},
+        )
+        self.assertEqual(
+            sum(option["is_best_balanced"] for option in options),
+            1,
+        )
+        self.assertEqual(
+            sum(option["is_lowest_co2"] for option in options),
+            1,
+        )
+
+    def test_compare_limits_exhaustive_listing_to_six_stops(self) -> None:
+        app.state.optimizer = FakeAgent()
+        app.state.routing_client = FakeTomTomRouting()
+        stops = list(REQUEST["stops"])
+        for index in range(3, 8):
+            stops.append(
+                {
+                    "id": f"S{index}",
+                    "name": f"Stop {index}",
+                    "location": {
+                        "lat": 12.9352 + index * 0.01,
+                        "lng": 77.6245 + index * 0.01,
+                    },
+                    "load_kg": 50,
+                    "window_start": "09:00",
+                    "window_end": "23:59",
+                }
+            )
+
+        response = self.client.post(
+            "/api/routes/compare",
+            json={**REQUEST, "stops": stops},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertFalse(body["route_options_complete"])
+        self.assertEqual(body["route_options"], [])
 
     def test_compare_hides_alternative_without_strict_co2_improvement(self) -> None:
         app.state.optimizer = FakeAgent()
@@ -138,7 +265,8 @@ class RouteApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertIsNone(body["optimized"])
-        self.assertIn("Only the traditional route is shown", body["model_status"])
+        self.assertEqual(len(body["optimization_failure_reasons"]), 1)
+        self.assertIn("Estimated CO₂ was not lower", body["optimization_failure_reasons"][0])
 
     def test_compare_rejects_lower_co2_candidate_that_misses_a_window(self) -> None:
         app.state.optimizer = FakeAgent()
@@ -149,7 +277,10 @@ class RouteApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertIsNone(body["optimized"])
-        self.assertIn("all-deliveries-on-time", body["model_status"])
+        self.assertTrue(
+            any("missed their time windows" in reason
+                for reason in body["optimization_failure_reasons"])
+        )
 
     def test_compare_rejects_candidate_over_vehicle_capacity(self) -> None:
         app.state.optimizer = FakeAgent()
@@ -162,7 +293,26 @@ class RouteApiTests(unittest.TestCase):
         response = self.client.post("/api/routes/compare", json=overloaded_request)
 
         self.assertEqual(response.status_code, 200)
-        self.assertIsNone(response.json()["optimized"])
+        body = response.json()
+        self.assertIsNone(body["optimized"])
+        self.assertTrue(
+            any("exceeds vehicle capacity" in reason
+                for reason in body["optimization_failure_reasons"])
+        )
+
+    def test_compare_explains_when_optimizer_returns_no_candidate(self) -> None:
+        app.state.optimizer = NoRouteAgent()
+        app.state.routing_client = FakeTomTomRouting()
+
+        response = self.client.post("/api/routes/compare", json=REQUEST)
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertIsNone(body["optimized"])
+        self.assertIn(
+            "PPO search found no stop order",
+            body["optimization_failure_reasons"][0],
+        )
 
     def test_compare_rejects_invalid_coordinates(self) -> None:
         invalid_request = {**REQUEST, "depot": {"name": "Hub", "location": {"lat": 120, "lng": 0}}}

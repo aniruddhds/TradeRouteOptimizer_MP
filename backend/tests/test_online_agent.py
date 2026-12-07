@@ -8,6 +8,7 @@ import torch
 
 from backend.app.online_agent import OnlinePPOAgent, make_agent
 from backend.app.schemas import RouteRequest
+from backend.app.tomtom_routing import Leg
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -55,7 +56,7 @@ class OnlinePPOAgentTests(unittest.TestCase):
 
     def test_checkpoint_warm_starts_agent_and_updates_persist(self) -> None:
         legs = {
-            (origin, destination): (distance, duration)
+            (origin, destination): Leg(distance, duration)
             for origin, destination, distance, duration in [
                 ("__depot__", "__depot__", 0, 0),
                 ("__depot__", "A", 2, 5),
@@ -93,7 +94,7 @@ class OnlinePPOAgentTests(unittest.TestCase):
 
     def test_exact_search_selects_lower_emission_route(self) -> None:
         legs = {
-            (origin, destination): (distance, duration)
+            (origin, destination): Leg(distance, duration)
             for origin, destination, distance, duration in [
                 ("__depot__", "__depot__", 0, 0),
                 ("__depot__", "A", 2, 5),
@@ -125,6 +126,30 @@ class OnlinePPOAgentTests(unittest.TestCase):
 
         self.assertEqual(order, ["A", "B"])
 
+    def test_exact_search_avoids_steep_leg_when_selecting_stop_order(self) -> None:
+        ids = ["__depot__", "A", "B"]
+        legs = {
+            (origin, destination): Leg(
+                1.0,
+                1.0,
+                ascent_m=3000.0 if (origin, destination) == ("__depot__", "A") else 0.0,
+            )
+            for origin in ids
+            for destination in ids
+        }
+
+        with tempfile.TemporaryDirectory() as directory:
+            agent = OnlinePPOAgent(CHECKPOINT, Path(directory) / "agent.pt")
+            baseline_co2 = agent._route_co2(REQUEST, legs, ["A", "B"])
+            order = agent._search_exact(
+                REQUEST,
+                legs,
+                lambda_weight=0.0,
+                baseline_co2=baseline_co2,
+            )
+
+        self.assertEqual(order, ["B", "A"])
+
     def test_exact_search_matches_best_feasible_permutation(self) -> None:
         request_data = REQUEST.model_dump()
         request_data["stops"].append(
@@ -140,7 +165,7 @@ class OnlinePPOAgentTests(unittest.TestCase):
         request = RouteRequest.model_validate(request_data)
         ids = ["__depot__", "A", "B", "C"]
         legs = {
-            (origin, destination): (
+            (origin, destination): Leg(
                 0.0 if origin == destination else float(
                     (ids.index(origin) * 3 + ids.index(destination) * 5) % 7 + 1
                 ),
@@ -183,7 +208,7 @@ class OnlinePPOAgentTests(unittest.TestCase):
     def test_returns_no_route_when_no_order_beats_baseline(self) -> None:
         ids = ["__depot__", "A", "B"]
         legs = {
-            (origin, destination): (
+            (origin, destination): Leg(
                 0.0 if origin == destination else 1.0,
                 0.0 if origin == destination else 5.0,
             )
@@ -234,7 +259,7 @@ class OnlinePPOAgentTests(unittest.TestCase):
         baseline_edges = set(zip(path[:-1], path[1:], strict=True))
         ids = ["__depot__", *baseline_order]
         legs = {
-            (origin, destination): (
+            (origin, destination): Leg(
                 0.0
                 if origin == destination
                 else 10.0

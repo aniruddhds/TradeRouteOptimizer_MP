@@ -57,11 +57,29 @@ export interface RouteResult {
   runtime_ms: number;
 }
 
+export interface RouteOption {
+  rank: number;
+  sequence: StopArrival[];
+  geometry: [number, number][];
+  total_distance_km: number;
+  total_time_min: number;
+  co2_kg: number;
+  objective_score: number;
+  feasible: boolean;
+  improves_co2: boolean;
+  is_best_balanced: boolean;
+  is_lowest_co2: boolean;
+  failure_reasons: string[];
+}
+
 export interface CompareResponse {
   mode: ResultMode;
   model_status: string;
   baseline: RouteResult;
   optimized: RouteResult | null; // null when no trained model is available
+  route_options: RouteOption[];
+  route_options_complete: boolean;
+  optimization_failure_reasons: string[];
   lambda_weight: number;
   agent_training_updates: number;
   emission_assumptions: { kg_co2_per_km: number; note: string };
