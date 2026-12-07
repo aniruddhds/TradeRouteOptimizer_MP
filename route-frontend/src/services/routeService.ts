@@ -1,5 +1,5 @@
 import axios from "axios";
-import type { CompareResponse, HealthResponse, RouteRequest, RouteService } from "../types/route";
+import type { CompareResponse, HealthResponse, ModelMetrics, RouteRequest, RouteService } from "../types/route";
 import { mockRouteService } from "./mockRouteService";
 
 // The only place the app talks to the backend. Pages never import axios directly.
@@ -10,6 +10,7 @@ const http = axios.create({
 
 export const httpRouteService: RouteService = {
   health: async () => (await http.get<HealthResponse>("/api/health")).data,
+  modelMetrics: async () => (await http.get<ModelMetrics>("/api/model/metrics")).data,
   compare: async (req: RouteRequest) =>
     (await http.post<CompareResponse>("/api/routes/compare", req)).data,
 };

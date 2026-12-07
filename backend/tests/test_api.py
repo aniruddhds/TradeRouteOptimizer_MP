@@ -39,6 +39,7 @@ class FakeAgent:
 
     def optimize(self, route_request, legs, lambda_weight, baseline_stop_ids):
         self.lambda_weight = lambda_weight
+        self.legs = legs
         self.baseline_stop_ids = baseline_stop_ids
         return [stop.id for stop in reversed(route_request.stops)]
 
@@ -126,6 +127,16 @@ class RouteApiTests(unittest.TestCase):
             },
         )
 
+    def test_model_metrics_exposes_training_and_hourly_traffic_history(self) -> None:
+        response = self.client.get("/api/model/metrics")
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertTrue(body["model_loaded"] is False)
+        self.assertEqual(len(body["training_history"]["2.0"]), 20)
+        self.assertEqual(len(body["traffic_profile"]), 24)
+        self.assertEqual(body["traffic_profile"][0]["hour"], 0)
+
     def test_compare_requires_tomtom_configuration(self) -> None:
         app.state.optimizer = object()
         response = self.client.post("/api/routes/compare", json=REQUEST)
@@ -162,6 +173,7 @@ class RouteApiTests(unittest.TestCase):
         )
         self.assertEqual(agent.baseline_stop_ids, ["S1", "S2"])
         self.assertEqual(body["lambda_weight"], 2.0)
+        self.assertEqual(body["traffic_multiplier"], 1.0)
         self.assertEqual(body["agent_training_updates"], 3)
         self.assertEqual(body["emission_assumptions"]["kg_co2_per_km"], 2.68)
         self.assertEqual(body["optimization_failure_reasons"], [])
@@ -182,6 +194,23 @@ class RouteApiTests(unittest.TestCase):
             1,
         )
         self.assertEqual(agent.lambda_weight, 2.0)
+
+    def test_traffic_multiplier_scales_route_durations_and_optimizer_inputs(self) -> None:
+        agent = FakeAgent()
+        app.state.optimizer = agent
+        app.state.routing_client = FakeTomTomRouting()
+
+        response = self.client.post(
+            "/api/routes/compare",
+            json={**REQUEST, "traffic_multiplier": 2.0},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["traffic_multiplier"], 2.0)
+        self.assertEqual(agent.legs[("__depot__", "S1")].duration_min, 10.0)
+        self.assertEqual(body["baseline"]["total_time_min"], 75.0)
+        self.assertEqual(body["optimized"]["total_time_min"], 90.0)
 
     def test_compare_enumerates_all_orders_for_five_stops(self) -> None:
         app.state.optimizer = FakeAgent()
@@ -318,6 +347,14 @@ class RouteApiTests(unittest.TestCase):
         invalid_request = {**REQUEST, "depot": {"name": "Hub", "location": {"lat": 120, "lng": 0}}}
 
         response = self.client.post("/api/routes/compare", json=invalid_request)
+
+        self.assertEqual(response.status_code, 422)
+
+    def test_compare_rejects_unsupported_traffic_multiplier(self) -> None:
+        response = self.client.post(
+            "/api/routes/compare",
+            json={**REQUEST, "traffic_multiplier": 3.0},
+        )
 
         self.assertEqual(response.status_code, 422)
 

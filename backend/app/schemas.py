@@ -54,6 +54,7 @@ class RouteRequest(ContractModel):
     vehicle: VehicleSpec
     departure_time: str
     lambda_weight: float = Field(default=2.0, ge=0, le=100, allow_inf_nan=False)
+    traffic_multiplier: float = Field(default=1.0, ge=0.5, le=2.5, allow_inf_nan=False)
 
     @field_validator("departure_time")
     @classmethod
@@ -118,8 +119,29 @@ class CompareResponse(ContractModel):
     route_options_complete: bool = False
     optimization_failure_reasons: list[str] = Field(default_factory=list)
     lambda_weight: float
+    traffic_multiplier: float
     agent_training_updates: int
     emission_assumptions: EmissionAssumptions
+
+
+class TrainingPoint(ContractModel):
+    steps: int
+    co2: float
+    time: float
+    reward: float
+
+
+class TrafficProfilePoint(ContractModel):
+    hour: int = Field(ge=0, le=23)
+    multiplier: float = Field(gt=0, allow_inf_nan=False)
+
+
+class ModelMetricsResponse(ContractModel):
+    model_loaded: bool
+    model_checkpoint: str | None
+    training_updates: int
+    training_history: dict[str, list[TrainingPoint]]
+    traffic_profile: list[TrafficProfilePoint]
 
 
 class HealthResponse(ContractModel):

@@ -35,6 +35,7 @@ export interface RouteRequest {
   vehicle: VehicleSpec;
   departure_time: string; // "HH:MM"
   lambda_weight: number;
+  traffic_multiplier: number; // scenario scale applied to live traffic-aware durations
 }
 
 export interface StopArrival {
@@ -81,8 +82,29 @@ export interface CompareResponse {
   route_options_complete: boolean;
   optimization_failure_reasons: string[];
   lambda_weight: number;
+  traffic_multiplier: number;
   agent_training_updates: number;
   emission_assumptions: { kg_co2_per_km: number; note: string };
+}
+
+export interface TrainingPoint {
+  steps: number;
+  co2: number;
+  time: number;
+  reward: number;
+}
+
+export interface TrafficProfilePoint {
+  hour: number;
+  multiplier: number;
+}
+
+export interface ModelMetrics {
+  model_loaded: boolean;
+  model_checkpoint: string | null;
+  training_updates: number;
+  training_history: Record<string, TrainingPoint[]>;
+  traffic_profile: TrafficProfilePoint[];
 }
 
 export interface HealthResponse {
@@ -95,4 +117,5 @@ export interface HealthResponse {
 export interface RouteService {
   health(): Promise<HealthResponse>;
   compare(req: RouteRequest): Promise<CompareResponse>;
+  modelMetrics(): Promise<ModelMetrics>;
 }

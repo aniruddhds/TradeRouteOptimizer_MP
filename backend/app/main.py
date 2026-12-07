@@ -1,9 +1,11 @@
 from contextlib import asynccontextmanager
+import json
 from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import ValidationError
 
 from .elevation import ElevationError
 from .online_agent import EXACT_SEARCH_STOP_LIMIT, OnlinePPOAgent, make_agent
@@ -17,9 +19,10 @@ from .schemas import (
     CompareResponse,
     EmissionAssumptions,
     HealthResponse,
+    ModelMetricsResponse,
     RouteRequest,
 )
-from .tomtom_routing import TomTomError, TomTomRoutingClient
+from .tomtom_routing import CalculatedRoute, Leg, TomTomError, TomTomRoutingClient
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(BACKEND_ROOT / ".env", override=False)
@@ -29,6 +32,30 @@ EMISSION_NOTE = (
     "sampled uphill/downhill profiles. Elevation uses Open-Meteo's 90 m "
     "Copernicus DEM; grade energy and vehicle efficiency are approximate."
 )
+TRAINING_HISTORY_PATH = BACKEND_ROOT.parent / "TrainedModel" / "drl_scratch_history.json"
+TRAFFIC_PROFILE_PATH = BACKEND_ROOT.parent / "TrainedModel" / "traffic_mult.json"
+
+
+def _scale_leg_duration(leg: Leg, multiplier: float) -> Leg:
+    return Leg(
+        distance_km=leg.distance_km,
+        duration_min=leg.duration_min * multiplier,
+        ascent_m=leg.ascent_m,
+        descent_m=leg.descent_m,
+        geometry=leg.geometry,
+    )
+
+
+def _scale_traffic_matrix(
+    legs: dict[tuple[str, str], Leg], multiplier: float
+) -> dict[tuple[str, str], Leg]:
+    return {
+        key: _scale_leg_duration(leg, multiplier) for key, leg in legs.items()
+    }
+
+
+def _scale_route_durations(legs: list[Leg], multiplier: float) -> list[Leg]:
+    return [_scale_leg_duration(leg, multiplier) for leg in legs]
 
 
 @asynccontextmanager
@@ -63,6 +90,33 @@ def health(request: Request) -> HealthResponse:
     )
 
 
+@app.get("/api/model/metrics", response_model=ModelMetricsResponse)
+def model_metrics(request: Request) -> ModelMetricsResponse:
+    agent: OnlinePPOAgent | None = getattr(request.app.state, "optimizer", None)
+    try:
+        with TRAINING_HISTORY_PATH.open(encoding="utf-8") as file:
+            training_history = json.load(file)
+        with TRAFFIC_PROFILE_PATH.open(encoding="utf-8") as file:
+            traffic_data = json.load(file)
+        return ModelMetricsResponse(
+            model_loaded=agent is not None,
+            model_checkpoint=str(agent.checkpoint_path) if agent else None,
+            training_updates=agent.training_updates if agent else 0,
+            training_history=training_history,
+            traffic_profile=[
+                {"hour": int(hour), "multiplier": multiplier}
+                for hour, multiplier in sorted(
+                    traffic_data.items(), key=lambda entry: int(entry[0])
+                )
+            ],
+        )
+    except (OSError, json.JSONDecodeError, TypeError, ValueError, ValidationError) as error:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Model training or traffic telemetry is unavailable: {error}",
+        ) from error
+
+
 @app.post("/api/routes/compare", response_model=CompareResponse)
 def compare_routes(route_request: RouteRequest, request: Request) -> CompareResponse:
     agent: OnlinePPOAgent | None = getattr(request.app.state, "optimizer", None)
@@ -80,7 +134,10 @@ def compare_routes(route_request: RouteRequest, request: Request) -> CompareResp
         )
 
     try:
-        matrix = routing_client.compute_matrix(route_request)
+        matrix = _scale_traffic_matrix(
+            routing_client.compute_matrix(route_request),
+            route_request.traffic_multiplier,
+        )
         baseline_stops = traditional_stop_order(route_request, matrix)
         baseline_stop_ids = [stop.id for stop in baseline_stops]
         stop_ids = agent.optimize(
@@ -90,6 +147,12 @@ def compare_routes(route_request: RouteRequest, request: Request) -> CompareResp
             baseline_stop_ids,
         )
         baseline_route = routing_client.compute_route(route_request, baseline_stops)
+        baseline_route = CalculatedRoute(
+            legs=_scale_route_durations(
+                baseline_route.legs, route_request.traffic_multiplier
+            ),
+            geometry=baseline_route.geometry,
+        )
         optimized_stops = None
         optimized_route = None
         if stop_ids is not None:
@@ -102,6 +165,12 @@ def compare_routes(route_request: RouteRequest, request: Request) -> CompareResp
             optimized_stops = [stops_by_id[stop_id] for stop_id in stop_ids]
             optimized_route = routing_client.compute_route(
                 route_request, optimized_stops
+            )
+            optimized_route = CalculatedRoute(
+                legs=_scale_route_durations(
+                    optimized_route.legs, route_request.traffic_multiplier
+                ),
+                geometry=optimized_route.geometry,
             )
     except (TomTomError, ElevationError) as error:
         raise HTTPException(
@@ -187,6 +256,7 @@ def compare_routes(route_request: RouteRequest, request: Request) -> CompareResp
         ),
         optimization_failure_reasons=optimization_failure_reasons,
         lambda_weight=route_request.lambda_weight,
+        traffic_multiplier=route_request.traffic_multiplier,
         agent_training_updates=agent.training_updates,
         emission_assumptions=EmissionAssumptions(
             kg_co2_per_km=2.68,

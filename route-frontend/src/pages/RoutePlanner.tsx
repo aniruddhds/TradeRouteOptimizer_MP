@@ -79,6 +79,7 @@ export default function RoutePlanner({ onRun, loading }: Props) {
       vehicle: { type: vehicle, capacity_kg: capacity },
       departure_time: departure,
       lambda_weight: lambdaWeight,
+      traffic_multiplier: 1,
     });
   };
 
@@ -126,7 +127,6 @@ export default function RoutePlanner({ onRun, loading }: Props) {
           <h2 className="font-semibold">Selected delivery stops ({stops.length})</h2>
           <div className="flex flex-wrap gap-2">
             <button type="button" onClick={addStop} className="rounded-md border border-slate-300 px-3 py-1.5 text-sm hover:bg-slate-50">Add stop</button>
-            <button type="button" onClick={() => setStops([])} className="rounded-md border border-slate-300 px-3 py-1.5 text-sm hover:bg-slate-50">Clear</button>
           </div>
         </div>
         {stops.length === 0 && <p className="text-sm text-slate-500">No stops yet. Add and enter the locations you want routed.</p>}

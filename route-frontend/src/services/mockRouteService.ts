@@ -1,4 +1,4 @@
-import type { CompareResponse, HealthResponse, LatLng, RouteRequest, RouteResult, RouteService, Stop } from "../types/route";
+import type { CompareResponse, HealthResponse, LatLng, ModelMetrics, RouteRequest, RouteResult, RouteService, Stop } from "../types/route";
 
 // Synthetic demo data. Coordinates are approximate Bengaluru locations.
 const s = (id: string, name: string, lat: number, lng: number, load_kg: number, window_start: string, window_end: string): Stop =>
@@ -45,7 +45,7 @@ function evaluate(label: string, order: Stop[], req: RouteRequest): RouteResult 
   for (const st of order) {
     const d = haversineKm(prev, st.location) * ROAD_FACTOR;
     km += d;
-    clock += (d / speed) * 60;
+    clock += (d / speed) * 60 * req.traffic_multiplier;
     const ok = clock <= toMin(st.window_end);
     if (ok) onTime++;
     sequence.push({ stop_id: st.id, name: st.name, arrival_time: fmt(clock), on_time: ok });
@@ -58,7 +58,7 @@ function evaluate(label: string, order: Stop[], req: RouteRequest): RouteResult 
 
   const back = haversineKm(prev, req.depot.location) * ROAD_FACTOR;
   km += back;
-  clock += (back / speed) * 60;
+  clock += (back / speed) * 60 * req.traffic_multiplier;
   geometry.push([req.depot.location.lat, req.depot.location.lng]);
 
   return {
@@ -93,6 +93,15 @@ export const mockRouteService: RouteService = {
   async health(): Promise<HealthResponse> {
     return { status: "ok (mock)", model_loaded: false, model_checkpoint: null, live_routing_available: false };
   },
+  async modelMetrics(): Promise<ModelMetrics> {
+    return {
+      model_loaded: false,
+      model_checkpoint: null,
+      training_updates: 0,
+      training_history: {},
+      traffic_profile: [],
+    };
+  },
   async compare(req: RouteRequest): Promise<CompareResponse> {
     await delay(600);
     return {
@@ -104,6 +113,7 @@ export const mockRouteService: RouteService = {
       route_options_complete: false,
       optimization_failure_reasons: [],
       lambda_weight: req.lambda_weight,
+      traffic_multiplier: req.traffic_multiplier,
       agent_training_updates: 0,
       emission_assumptions: {
         kg_co2_per_km: KG_CO2_PER_KM,

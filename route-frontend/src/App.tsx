@@ -1,6 +1,7 @@
 import { useState } from "react";
 import RoutePlanner from "./pages/RoutePlanner";
 import Results from "./pages/Results";
+import ModelSimulation from "./pages/ModelSimulation";
 import { errorMessage, getRouteService } from "./services/routeService";
 import type { CompareResponse, RouteRequest } from "./types/route";
 
@@ -9,10 +10,11 @@ const SOURCE = import.meta.env.VITE_DATA_SOURCE === "mock"
   ? "Demo (synthetic data, heuristic only)"
   : "TomTom live traffic + online PPO";
 
-type Tab = "planner" | "results";
+type Tab = "planner" | "results" | "model";
 const NAV: { id: Tab; label: string }[] = [
   { id: "planner", label: "Route Planner" },
   { id: "results", label: "Dashboard & Comparison" },
+  { id: "model", label: "Model & Simulation" },
 ];
 
 export default function App() {
@@ -21,6 +23,7 @@ export default function App() {
   const [res, setRes] = useState<CompareResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [plannerResetKey, setPlannerResetKey] = useState(0);
 
   const run = async (r: RouteRequest) => {
     setLoading(true);
@@ -35,6 +38,14 @@ export default function App() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const clearRoutes = () => {
+    setPlannerResetKey((key) => key + 1);
+    setReq(null);
+    setRes(null);
+    setError(null);
+    setTab("planner");
   };
 
   return (
@@ -54,16 +65,30 @@ export default function App() {
       </aside>
 
       <main className="min-w-0 flex-1 p-4 md:p-8">
-        <header className="mb-6">
-          <h1 className="text-2xl font-semibold">{tab === "planner" ? "Route Planner" : "Dashboard & Comparison"}</h1>
-          <p className="text-sm text-slate-500">Data source: {SOURCE}</p>
+        <header className="mb-6 flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h1 className="text-2xl font-semibold">
+              {tab === "planner" ? "Route Planner" : tab === "results" ? "Dashboard & Comparison" : "Model & Simulation"}
+            </h1>
+            <p className="text-sm text-slate-500">Data source: {SOURCE}</p>
+          </div>
+          <button
+            type="button"
+            onClick={clearRoutes}
+            disabled={loading}
+            className="rounded-md border border-red-200 px-3 py-2 text-sm font-medium text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Clear all routes
+          </button>
         </header>
 
         {error && <div className="mb-4 rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</div>}
 
-        {tab === "planner"
-          ? <RoutePlanner onRun={run} loading={loading} />
-          : <Results req={req} res={res} loading={loading} />}
+        <div hidden={tab !== "planner"}>
+          <RoutePlanner key={plannerResetKey} onRun={run} loading={loading} />
+        </div>
+        {tab === "results" && <Results req={req} res={res} loading={loading} />}
+        {tab === "model" && <ModelSimulation req={req} res={res} loading={loading} onSimulate={run} />}
       </main>
     </div>
   );

@@ -23,6 +23,12 @@ if (-not (Test-Path backend\.env)) { Copy-Item backend\.env.example backend\.env
 Set `TOMTOM_API_KEY` in `backend\.env`. Keep API keys out of frontend
 configuration.
 
+The Route Planner submits delivery details to the backend for live-traffic
+comparison. Dashboard & Comparison shows route metrics and maps; Model &
+Simulation visualizes the supplied PPO training history and hourly traffic
+profile. Traffic scenarios scale live travel durations only, not distance or
+the documented emissions assumptions.
+
 ## Backend
 
 See [backend/README.md](backend/README.md) for setup, API endpoints, tests, and

@@ -57,8 +57,11 @@ export default function Results({ req, res, loading }: Props) {
   const opt = res.optimized;
   const current = opt ?? base;
   const totalLoadKg = req.stops.reduce((total, stop) => total + stop.load_kg, 0);
-  const topRankedOptions = res.mode === "trained"
-    ? res.route_options.slice(0, 2).filter((route) => route.geometry.length > 1)
+  const feasibleRankedOptions = res.route_options.filter(
+    (route) => route.feasible && route.geometry.length > 1,
+  );
+  const topRankedOptions = res.mode === "trained" && !res.optimized && feasibleRankedOptions.length > 1
+    ? feasibleRankedOptions.slice(0, 2)
     : [];
   const rankedPair = topRankedOptions.length === 2
     ? { green: topRankedOptions[0], red: topRankedOptions[1] }
@@ -72,9 +75,6 @@ export default function Results({ req, res, loading }: Props) {
     res.mode === "trained" ? ["Trained PPO model", "bg-green-100 text-green-800"]
     : res.mode === "demo" ? ["Demo mode: not a trained model", "bg-amber-100 text-amber-800"]
     : ["Model unavailable", "bg-slate-200 text-slate-700"];
-  const co2Gain = rankedPair
-    ? improvement(rankedPair.red.co2_kg, rankedPair.green.co2_kg)
-    : opt ? improvement(base.co2_kg, opt.co2_kg) : null;
   const rankedRoutes = topRankedOptions.map((route) => ({
     geometry: route.geometry,
     label: `Rank ${route.rank}`,
@@ -179,21 +179,31 @@ export default function Results({ req, res, loading }: Props) {
       </div>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <Card label="Stops" value={String(req.stops.length)} />
+        <Card label="Total deliveries" value={String(req.stops.length)} />
         <Card label={rankedPair ? "Distance (rank 1 route)" : `Distance (${opt ? "optimized" : "baseline"})`} value={`${displayRoute.total_distance_km.toFixed(1)} km`} />
         <Card label={rankedPair ? "Estimated time (rank 1 route)" : "Estimated time"} value={`${displayRoute.total_time_min.toFixed(0)} min`} />
-        <Card
-          label={rankedPair ? "CO₂ reduction (rank 1 vs rank 2)" : "CO₂ reduction (estimated)"}
-          value={fmtPct(co2Gain)}
-          hint={rankedPair ? "Green rank 1 compared with red rank 2" : opt ? undefined : "No qualifying alternative"}
-        />
+        <Card label="Estimated CO₂" value={`${displayRoute.co2_kg.toFixed(2)} kg`} />
       </div>
 
+      <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <Card label="CO₂ vs traditional route" value={opt ? difference(base.co2_kg, opt.co2_kg, "kg", 2) : "No qualifying alternative"} />
+        <Card label="Distance vs traditional route" value={opt ? difference(base.total_distance_km, opt.total_distance_km, "km", 2) : "—"} />
+        <Card label="Time vs traditional route" value={opt ? difference(base.total_time_min, opt.total_time_min, "min", 1) : "—"} />
+        <Card label="On-time deliveries" value={`${Math.round(current.on_time_rate * 100)}%`} hint={`${current.sequence.filter((stop) => stop.on_time).length}/${req.stops.length} deliveries on time`} />
+      </section>
+
       {opt && (
-        <section className="grid gap-3 xl:grid-cols-3">
-          <Card label="CO₂ vs traditional route" value={difference(base.co2_kg, opt.co2_kg, "kg", 2)} />
-          <Card label="Time vs traditional route" value={difference(base.total_time_min, opt.total_time_min, "min", 1)} />
-          <Card label="Distance vs traditional route" value={difference(base.total_distance_km, opt.total_distance_km, "km", 2)} />
+        <p className="text-sm text-slate-600">
+          Optimization outcome: {opt.co2_kg < base.co2_kg ? `${fmtPct(improvement(base.co2_kg, opt.co2_kg))} estimated CO₂ versus the traditional route.` : "No lower-emission qualifying PPO route was found."}
+          {" "}Traffic scenario: {res.traffic_multiplier.toFixed(2)}× live durations.
+        </p>
+      )}
+      {!opt && res.optimization_failure_reasons.length > 0 && (
+        <section className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+          <h2 className="font-semibold">No qualifying optimized route</h2>
+          <ul className="mt-2 list-disc space-y-1 pl-5">
+            {res.optimization_failure_reasons.map((reason) => <li key={reason}>{reason}</li>)}
+          </ul>
         </section>
       )}
 

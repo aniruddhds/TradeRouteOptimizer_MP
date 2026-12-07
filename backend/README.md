@@ -17,6 +17,12 @@ The default time weight is `2.0`; users can tune it in the planner. Updated
 actor/critic and optimizer state is persisted under `backend/.agent_state/` and
 does not overwrite the supplied checkpoint.
 
+`GET /api/model/metrics` serves the supplied PPO training history and hourly
+traffic multipliers to the Model & Simulation page. Route comparison requests
+accept `traffic_multiplier` from `0.5` to `2.5` (default `1.0`); this scales
+live traffic-aware travel durations for scenario analysis and does not change
+road distance or the emission model's base assumptions.
+
 The agent only receives stops submitted in the request. The LPG, last-mile, and
 traffic datasets are not used as route templates or to fill in locations.
 Live TomTom traffic comes from TomTom's Routing API (`traffic=true`), using the
