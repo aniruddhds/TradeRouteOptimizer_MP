@@ -1,4 +1,4 @@
-import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Bar, BarChart, CartesianGrid, Cell, LabelList, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import RouteMap from "../components/RouteMap";
 import type { CompareResponse, RouteRequest, RouteResult } from "../types/route";
 
@@ -263,16 +263,29 @@ export default function Results({ req, res, loading }: Props) {
                   ...chartRoutes.map((route) => ({
                     name: route.name,
                     value: route[c.key],
+                    displayValue: route[c.key].toFixed(c.key === "total_time_min" ? 1 : 2),
                   })),
-                ]}>
+                ]} margin={{ top: 16, right: 12, bottom: 8, left: 8 }}>
                   <CartesianGrid strokeDasharray="3 3" vertical={false} />
-                  <XAxis dataKey="name" />
-                  <YAxis />
+                  <XAxis
+                    dataKey="name"
+                    height={40}
+                    label={{ value: "Route option", position: "insideBottom", offset: -5 }}
+                  />
+                  <YAxis
+                    width={64}
+                    label={{
+                      value: c.key === "co2_kg" ? "CO₂ (kg)" : c.label,
+                      angle: -90,
+                      position: "insideLeft",
+                    }}
+                  />
                   <Tooltip />
                   <Bar dataKey="value">
                     {[base[c.key], opt ? opt[c.key] : 0].map((_, index) => (
                       <Cell key={index} fill={index === 0 ? BASE_COLOR : OPT_COLOR} />
                     ))}
+                    <LabelList dataKey="displayValue" position="top" fill="#334155" fontSize={12} />
                   </Bar>
                 </BarChart>
               </ResponsiveContainer>

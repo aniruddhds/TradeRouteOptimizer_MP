@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { CompareResponse, ModelMetrics, RouteRequest } from "../types/route";
 import { errorMessage, getRouteService } from "../services/routeService";
-import { Bar, BarChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Bar, BarChart, CartesianGrid, LabelList, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 
 const service = getRouteService();
 const chartCard = "rounded-xl border border-slate-200 bg-white p-5";
@@ -99,10 +99,17 @@ export default function ModelSimulation({ req, res, loading, onSimulate }: Props
           <p className="mb-3 text-xs text-slate-500">Recorded checkpoint values from the supplied training history; higher reward is better.</p>
           <div className="h-72">
             <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={selectedHistory}>
+              <LineChart data={selectedHistory} margin={{ top: 8, right: 12, bottom: 8, left: 8 }}>
                 <CartesianGrid strokeDasharray="3 3" />
-                <XAxis dataKey="stepsLabel" />
-                <YAxis />
+                <XAxis
+                  dataKey="stepsLabel"
+                  height={40}
+                  label={{ value: "Training steps (thousands)", position: "insideBottom", offset: -5 }}
+                />
+                <YAxis
+                  width={64}
+                  label={{ value: "Average reward", angle: -90, position: "insideLeft" }}
+                />
                 <Tooltip />
                 <Line type="monotone" dataKey="reward" name="Average reward" stroke="#15803d" strokeWidth={2} dot={false} />
               </LineChart>
@@ -121,12 +128,22 @@ export default function ModelSimulation({ req, res, loading, onSimulate }: Props
         {metrics?.traffic_profile.length ? (
           <div className="mt-4 h-64">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={metrics.traffic_profile}>
+              <BarChart data={metrics.traffic_profile} margin={{ top: 16, right: 12, bottom: 8, left: 8 }}>
                 <CartesianGrid strokeDasharray="3 3" vertical={false} />
-                <XAxis dataKey="hour" tickFormatter={(hour: number) => `${String(hour).padStart(2, "0")}:00`} />
-                <YAxis />
+                <XAxis
+                  dataKey="hour"
+                  tickFormatter={(hour: number) => `${String(hour).padStart(2, "0")}:00`}
+                  height={40}
+                  label={{ value: "Hour of day", position: "insideBottom", offset: -5 }}
+                />
+                <YAxis
+                  width={64}
+                  label={{ value: "Traffic multiplier (×)", angle: -90, position: "insideLeft" }}
+                />
                 <Tooltip labelFormatter={(hour) => `${String(hour).padStart(2, "0")}:00`} />
-                <Bar dataKey="multiplier" name="Traffic multiplier" fill="#64748b" />
+                <Bar dataKey="multiplier" name="Traffic multiplier" fill="#64748b">
+                  <LabelList dataKey="multiplier" position="top" fill="#334155" fontSize={11} />
+                </Bar>
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -194,10 +211,21 @@ function TrainingMetricChart({
       <h3 className="mb-2 text-sm font-medium">{title}</h3>
       <div className="h-52">
         <ResponsiveContainer width="100%" height="100%">
-          <LineChart data={data}>
+          <LineChart data={data} margin={{ top: 8, right: 12, bottom: 8, left: 8 }}>
             <CartesianGrid strokeDasharray="3 3" />
-            <XAxis dataKey="stepsLabel" />
-            <YAxis />
+            <XAxis
+              dataKey="stepsLabel"
+              height={40}
+              label={{ value: "Training steps (thousands)", position: "insideBottom", offset: -5 }}
+            />
+            <YAxis
+              width={64}
+              label={{
+                value: dataKey === "co2" ? "CO₂ emissions (kg/episode)" : "Travel time (min/episode)",
+                angle: -90,
+                position: "insideLeft",
+              }}
+            />
             <Tooltip />
             <Line type="monotone" dataKey={dataKey} name={title} stroke={color} strokeWidth={2} dot={false} />
           </LineChart>

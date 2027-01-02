@@ -3,3 +3,14 @@
 body {
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
 }
+
+.route-direction-icon {
+  background: transparent;
+  border: 0;
+}
+
+.route-direction-icon svg {
+  display: block;
+  width: 20px;
+  height: 20px;
+}
